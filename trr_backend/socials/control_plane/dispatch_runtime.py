@@ -7,6 +7,7 @@ import logging
 from collections.abc import Mapping
 from contextlib import nullcontext
 from datetime import timedelta
+from time import monotonic
 from typing import Any
 from uuid import uuid4
 
@@ -711,6 +712,7 @@ def recover_stale_unclaimed_dispatched_jobs(
 def dispatch_due_social_jobs(*, run_id: str | None = None, limit: int | None = None) -> dict[str, Any]:
     # Authoritative dispatcher; the legacy default delegates here while
     # deliberate compatibility overrides remain selected by the bridge.
+    dispatch_started = monotonic()
     safe_limit = max(1, min(int(limit or legacy._modal_dispatch_limit()), legacy.SOCIAL_JOB_CLAIM_BATCH_SIZE_MAX))
     if not legacy.is_queue_enabled():
         return {"dispatched_job_ids": [], "dispatch_attempts": 0, "reason": "queue_disabled"}
@@ -980,6 +982,13 @@ def dispatch_due_social_jobs(*, run_id: str | None = None, limit: int | None = N
         job_id = str(job.get("id") or "").strip()
         if not job_id:
             continue
+        if platform == "instagram" and stage == legacy.INSTAGRAM_COMMENTS_SCRAPLING_STAGE:
+            logger.info(
+                "instagram_comments_dispatch_candidate job_id=%s run_id=%s elapsed_ms=%d",
+                job_id,
+                job_run_id,
+                (monotonic() - dispatch_started) * 1000,
+            )
         if int(job_config.get("detail_contract_version") or 0) == 1:
             from trr_backend.socials.control_plane import instagram_detail_targets as targets
 
@@ -1200,6 +1209,7 @@ def _mark_claimed_runs_running(jobs: list[dict[str, Any]]) -> None:
 
 
 def claim_and_process_social_job(*, job_id: str, worker_id: str, dispatch_token: str | None = None) -> dict[str, Any]:
+    claim_started = monotonic()
     claimed = legacy._claim_job_by_id(
         job_id=job_id,
         worker_id=worker_id,
@@ -1211,6 +1221,8 @@ def claim_and_process_social_job(*, job_id: str, worker_id: str, dispatch_token:
             "claimed": False,
             "job": legacy._load_current_job_row(job_id),
         }
+    if worker_id.startswith("modal:social-comments:"):
+        logger.info("instagram_comments_claimed job_id=%s claim_ms=%d", job_id, (monotonic() - claim_started) * 1000)
     _mark_claimed_runs_running([claimed])
     legacy._mark_claimed_modal_dispatch_running(claimed)
     result = _call_extracted_override("process_claimed_job", process_claimed_job, claimed, worker_id=worker_id)

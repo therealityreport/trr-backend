@@ -5195,6 +5195,7 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
                 stored_coverage_auth_blocked_gap = False
                 missing_classified = 0
                 with pg.db_connection(label="instagram-comments-scrapling-persist") as persist_conn:
+                    checkout_finished_at = time.monotonic()
                     if should_poll_cancellation(index):
                         _raise_if_cancelled(
                             job_id=job_id,
@@ -5208,6 +5209,7 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
                         runtime_metadata=dict(fetcher.runtime_metadata),
                         conn=persist_conn,
                     )
+                    save_started_at = time.monotonic()
                     persisted = persist_instagram_comments_for_post(
                         account_handle=account_handle,
                         shortcode=shortcode,
@@ -5219,6 +5221,7 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
                         enable_media_followups=_config_truthy(config.get("comments_enable_media_followups")),
                         conn=persist_conn,
                     )
+                    save_finished_at = time.monotonic()
                     stored_coverage_complete = _persisted_comment_coverage_is_complete(
                         result=result,
                         stored_total_comments=persisted.stored_total_comments,
@@ -5272,6 +5275,7 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
                             job_id=job_id,
                             reason=missing_classification_reason,
                         )
+                    audit_started_at = time.monotonic()
                     _insert_instagram_post_comments_audit(
                         conn=persist_conn,
                         run_id=run_id or None,
@@ -5286,7 +5290,11 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
                         fetched_total_count=observed_comment_count,
                         target_metadata=target_metadata_by_shortcode.get(shortcode) or {},
                     )
+                    commit_started_at = time.monotonic()
                     persist_conn.commit()
+                    commit_finished_at = time.monotonic()
+                    if first_post_persisted_at is None:
+                        first_post_persisted_at = lifecycle.now_utc()
                 saved_once_per_post_target_source_ids.append(shortcode)
                 _raise_if_job_lease_lost(
                     job_id=job_id,
@@ -5295,8 +5303,6 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
                 )
                 persist_elapsed_ms = int((time.monotonic() - persist_started_at) * 1000)
                 total_elapsed_ms = int((time.monotonic() - post_started_at) * 1000)
-                if first_post_persisted_at is None:
-                    first_post_persisted_at = lifecycle.now_utc()
                 persisted_reply_topology_complete = not _has_persisted_reply_topology_gap(
                     persisted.stored_reply_gap_total
                 )
@@ -5374,6 +5380,13 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
                         "shortcode": shortcode,
                         "fetch_elapsed_ms": fetch_elapsed_ms,
                         "persist_elapsed_ms": persist_elapsed_ms,
+                        "persist_checkout_ms": int((checkout_finished_at - persist_started_at) * 1000),
+                        "persist_prechecks_ms": int((save_started_at - checkout_finished_at) * 1000),
+                        "persist_comments_ms": int((save_finished_at - save_started_at) * 1000),
+                        "persist_coverage_ms": int((audit_started_at - save_finished_at) * 1000),
+                        "persist_audit_ms": int((commit_started_at - audit_started_at) * 1000),
+                        "persist_commit_ms": int((commit_finished_at - commit_started_at) * 1000),
+                        "persist_after_commit_ms": int((time.monotonic() - commit_finished_at) * 1000),
                         "total_elapsed_ms": total_elapsed_ms,
                         "comments_fetched": observed_comment_count,
                         "observed_comment_count": observed_comment_count,
