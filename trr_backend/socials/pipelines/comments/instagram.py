@@ -10,7 +10,7 @@ import re
 import time as time_module
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from typing import Any
 
@@ -2245,6 +2245,28 @@ def _ensure_instagram_comments_auth_ready_for_launch(
     )
 
 
+def _require_single_post_comments_shortcode(account_handle: str, source_id: str | None, *, conn: Any = None) -> str:
+    from trr_backend.socials.instagram.comments_scrapling.persistence import find_instagram_comment_target
+
+    shortcode = str(source_id or "").strip()
+    if not shortcode:
+        raise SocialIngestValidationError(
+            "SOCIAL_ACCOUNT_COMMENTS_SOURCE_ID_REQUIRED",
+            "source_id is required for single-post comment scrapes.",
+        )
+    connection = nullcontext(conn) if conn is not None else pg.db_read_connection(label="comments-single-post-preview")
+    with connection as lookup_conn:
+        post, catalog_post = find_instagram_comment_target(
+            account_handle=account_handle, shortcode=shortcode, conn=lookup_conn
+        )
+    if not post and not catalog_post:
+        raise SocialIngestValidationError(
+            "SOCIAL_ACCOUNT_COMMENTS_POST_NOT_FOUND",
+            "No saved Instagram post for this account matches source_id. Use the shortcode from the post URL.",
+        )
+    return shortcode
+
+
 def start_social_account_comments_scrape(
     platform: str,
     account_handle: str,
@@ -2412,12 +2434,9 @@ def start_social_account_comments_scrape(
                 normalized_source_id = str(source_id or "").strip()
                 if not normalized_source_id and len(explicit_target_source_ids) == 1:
                     normalized_source_id = explicit_target_source_ids[0]
-                if not normalized_source_id:
-                    raise SocialIngestValidationError(
-                        "SOCIAL_ACCOUNT_COMMENTS_SOURCE_ID_REQUIRED",
-                        "source_id is required for single-post comment scrapes.",
-                    )
-                target_source_ids = [normalized_source_id]
+                target_source_ids = [
+                    _require_single_post_comments_shortcode(normalized_account, normalized_source_id, conn=lock_conn)
+                ]
             else:
                 if explicit_target_source_ids:
                     target_source_ids = explicit_target_source_ids
@@ -4265,9 +4284,8 @@ def preview_social_account_comments_scrape(
                 "SOCIAL_ACCOUNT_COMMENTS_INVALID_TARGET_FILTER",
                 "target_filter is only supported for profile comment scrapes.",
             )
-        normalized_source_id = str(source_id or "").strip()
-        target_source_ids = [normalized_source_id] if normalized_source_id else []
-        target_count = len(target_source_ids)
+        shortcode = _require_single_post_comments_shortcode(normalized_account, source_id)
+        target_count = 1
         recommended_shard_count = 1
         effective_shard_count = 1
         strategy_metadata = _instagram_comments_load_strategy_metadata(
@@ -4291,7 +4309,7 @@ def preview_social_account_comments_scrape(
             "comments_sharding_enabled": False,
             "recommended_comments_shard_count": recommended_shard_count,
             "strategy_warnings": strategy_warnings,
-            "sample_target_source_ids": target_source_ids[:1],
+            "sample_target_source_ids": [shortcode],
             "timing": {
                 "target_preview_ms": round((time_module.perf_counter() - started_at) * 1000, 1),
                 "target_count_ms": 0.0,

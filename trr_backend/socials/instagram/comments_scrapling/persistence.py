@@ -450,6 +450,38 @@ def _find_instagram_catalog_post_for_comments(
         )
 
 
+def find_instagram_comment_target(
+    *,
+    account_handle: str,
+    shortcode: str,
+    conn: Any,
+    repo: Any = None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Return the matching saved post or catalog row without writing either."""
+    existing_post = find_instagram_post_for_comments(account_handle=account_handle, shortcode=shortcode, conn=conn)
+    if existing_post:
+        return existing_post, None
+
+    repo = repo if repo is not None else _load_repo_helpers()
+    normalized_account = str(account_handle or "").strip().lower().lstrip("@")
+    normalized_shortcode = str(shortcode or "").strip()
+    catalog_rows = repo._fetch_shared_catalog_rows(
+        "instagram",
+        normalized_account,
+        source_ids=[normalized_shortcode],
+        limit=1,
+        conn=conn,
+    )
+    catalog_row = next(iter(catalog_rows or []), None)
+    if not catalog_row:
+        catalog_row = _find_instagram_catalog_post_for_comments(
+            account_handle=normalized_account,
+            shortcode=normalized_shortcode,
+            conn=conn,
+        )
+    return None, catalog_row
+
+
 def _materialize_instagram_post_for_comments(
     *,
     repo: Any,
@@ -457,7 +489,9 @@ def _materialize_instagram_post_for_comments(
     shortcode: str,
     conn: Any,
 ) -> dict[str, Any]:
-    existing_post = find_instagram_post_for_comments(account_handle=account_handle, shortcode=shortcode, conn=conn)
+    existing_post, catalog_row = find_instagram_comment_target(
+        repo=repo, account_handle=account_handle, shortcode=shortcode, conn=conn
+    )
     if existing_post:
         return existing_post
 
@@ -469,20 +503,6 @@ def _materialize_instagram_post_for_comments(
         "materialization_stage": "comments_scrapling",
         "materialization_mode": "materialize_before_persist",
     }
-    catalog_rows = repo._fetch_shared_catalog_rows(
-        "instagram",
-        normalized_account,
-        source_ids=[str(shortcode or "").strip()],
-        limit=1,
-        conn=conn,
-    )
-    catalog_row = next(iter(catalog_rows or []), None)
-    if not catalog_row:
-        catalog_row = _find_instagram_catalog_post_for_comments(
-            account_handle=normalized_account,
-            shortcode=str(shortcode or "").strip(),
-            conn=conn,
-        )
     if not catalog_row:
         failure_metadata["catalog_row_found"] = False
         raise InstagramCommentsMaterializationError(
