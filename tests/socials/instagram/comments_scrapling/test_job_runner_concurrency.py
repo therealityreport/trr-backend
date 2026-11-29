@@ -206,10 +206,11 @@ def _run_job(jr: Any, repo: Any, targets: list[str], **config: Any) -> dict[str,
 
 
 @pytest.mark.parametrize(
-    ("verified", "reported", "mark_missing"), [(False, 1, False), (True, 2, False), (True, 1, True)]
+    ("verified", "capped", "reported", "mark_missing"),
+    [(False, False, 1, False), (False, True, 1, False), (True, False, 2, False), (True, False, 1, True)],
 )
 def test_bounded_public_job_only_classifies_missing_with_verified_count_parity(
-    monkeypatch: pytest.MonkeyPatch, verified: bool, reported: int, mark_missing: bool
+    monkeypatch: pytest.MonkeyPatch, verified: bool, capped: bool, reported: int, mark_missing: bool
 ) -> None:
     from trr_backend.repositories import social_season_analytics as repo
     from trr_backend.socials.instagram.comments_scrapling import job_runner as jr
@@ -227,6 +228,7 @@ def test_bounded_public_job_only_classifies_missing_with_verified_count_parity(
             "public_comments": {
                 "pagination_verified": verified,
                 "classification": "public_complete" if verified else "public_partial",
+                "limited_by_request": capped,
             }
         }
         return result
@@ -239,9 +241,18 @@ def test_bounded_public_job_only_classifies_missing_with_verified_count_parity(
         decisions.append(kwargs["is_complete"])
         return original_persist(**kwargs)
 
+    def check_health(*, target_source_ids: list[str]) -> list[dict[str, str]]:
+        # The legacy view compares the post's reported total to saved parent rows.
+        # It cannot override a verified public scan or a deliberate capped sample.
+        if verified or capped:
+            return [{"shortcode": target} for target in target_source_ids]
+        assert target_source_ids == ["A"]
+        return []
+
     monkeypatch.setattr(fetcher, "fetch_comments_for_shortcode", fetch)
     monkeypatch.setattr(jr, "persist_instagram_comments_for_post", persist)
     monkeypatch.setattr(jr, "_comments_run_has_due_jobs", lambda _run_id: False)
+    monkeypatch.setattr(jr, "_completion_residual_gap_targets_from_health", check_health)
     job = _run_job(jr, repo, ["A"], mode="single_post", instagram_scrape_mode="public_first", max_comments_per_post=80)
     assert job["status"] == "completed", job
     assert decisions == [mark_missing]

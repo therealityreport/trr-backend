@@ -1668,7 +1668,12 @@ def test_verified_public_relay_drains_parents_and_replies_past_count(monkeypatch
         ("child", "reply-tail"),
     ]
     assert [(c.comment_id, [r.comment_id for r in c.replies]) for c in result.comments] == [("p1", ["r1"]), ("p2", [])]
-    assert result.diagnostic_metadata["public_comments"]["pagination_verified"] is True
+    coverage = result.diagnostic_metadata["public_comments"]
+    assert coverage["pagination_verified"] is True
+    assert coverage["fallback_blocked_reason"] is None
+    assert coverage["top_level_pages"] == 2
+    assert coverage["reply_threads_checked"] == 1
+    assert coverage["reply_threads_verified"] == 2
     assert not result.fetch_failed
 
 

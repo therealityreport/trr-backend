@@ -4085,15 +4085,20 @@ class InstagramCommentsScraplingFetcher:
             )
             if verify_public_pagination:
                 verified = relay_metadata.get("native_complete") is True and not missing_reply_count(relay_comments)
+                classification = (
+                    "public_complete" if verified else "public_partial" if recovered_count else "public_blocked"
+                )
+                capped = public_comments_metadata["request_limit_reached"]
+                children = relay_metadata.get("child_comments") or {}
                 public_comments_metadata.update(
                     pagination_verified=verified,
                     source_exhausted=relay_metadata.get("top_level_exhausted") is True,
-                    classification="public_complete"
-                    if verified
-                    else "public_partial"
-                    if recovered_count
-                    else "public_blocked",
-                    limited_by_request=public_comments_metadata["request_limit_reached"],
+                    classification=classification,
+                    limited_by_request=capped,
+                    fallback_blocked_reason=None if verified or capped else f"{classification}_public_recovery_pending",
+                    top_level_pages=len(relay_metadata.get("pages") or []),
+                    reply_threads_checked=children.get("parent_attempts", 0),
+                    reply_threads_verified=len(set(children.get("completed_parent_ids") or [])),
                 )
             classification = str(public_comments_metadata.get("classification") or "public_blocked")
             # Item 4 (shared contract): derive the REAL public block signal from

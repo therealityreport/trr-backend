@@ -5548,7 +5548,19 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
             if not current:
                 return lifecycle.load_current_job_row(job_id)
             _prepare_completion_followups()
-            residual_gap_targets = _completion_residual_gap_targets_from_health(target_source_ids=target_source_ids)
+            resolved_public_targets = {
+                sample["shortcode"]
+                for sample in post_latency_samples
+                if verify_public_pagination
+                and (
+                    sample.get("is_complete") or (sample.get("public_comments") or {}).get("limited_by_request") is True
+                )
+            }
+            residual_gap_targets = _completion_residual_gap_targets_from_health(
+                target_source_ids=[
+                    shortcode for shortcode in target_source_ids if shortcode not in resolved_public_targets
+                ]
+            )
             completion_handoff_metadata = _completion_recovery_handoff_metadata(
                 run_id=run_id,
                 stage=stage,
