@@ -1544,7 +1544,7 @@ def test_public_relay_request_limit_is_partial_without_automatic_retry(missing_r
         fetcher._parser.session.close()
 
 
-def _relay_budget_node(identity, *, reply_count=0, previews=()):
+def _relay_budget_node(identity, *, reply_count: int | None = 0, previews=()):
     node = {
         "pk": identity,
         "text": f"comment {identity}",
