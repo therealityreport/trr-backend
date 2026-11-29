@@ -709,10 +709,14 @@ def recover_stale_unclaimed_dispatched_jobs(
     return recovered_rows
 
 
-def dispatch_due_social_jobs(*, run_id: str | None = None, limit: int | None = None) -> dict[str, Any]:
+def dispatch_due_social_jobs(
+    *, run_id: str | None = None, limit: int | None = None, recover: bool = True
+) -> dict[str, Any]:
     # Authoritative dispatcher; the legacy default delegates here while
     # deliberate compatibility overrides remain selected by the bridge.
     dispatch_started = monotonic()
+    if not recover and not run_id:
+        raise ValueError("Dispatch without recovery requires a run ID")
     safe_limit = max(1, min(int(limit or legacy._modal_dispatch_limit()), legacy.SOCIAL_JOB_CLAIM_BATCH_SIZE_MAX))
     if not legacy.is_queue_enabled():
         return {"dispatched_job_ids": [], "dispatch_attempts": 0, "reason": "queue_disabled"}
@@ -733,13 +737,17 @@ def dispatch_due_social_jobs(*, run_id: str | None = None, limit: int | None = N
             run_id=run_id,
             limit=max(safe_limit, 25),
         )
-        if run_id
+        if run_id and recover
         else []
     )
-    recovered_blocked = _call_extracted_override(
-        "recover_dispatch_blocked_no_progress_jobs",
-        recover_dispatch_blocked_no_progress_jobs,
-        limit=max(safe_limit, 25),
+    recovered_blocked = (
+        _call_extracted_override(
+            "recover_dispatch_blocked_no_progress_jobs",
+            recover_dispatch_blocked_no_progress_jobs,
+            limit=max(safe_limit, 25),
+        )
+        if recover
+        else []
     )
     resolution = legacy._modal_social_dispatch_resolution()
     ready = bool(resolution.get("resolved"))
@@ -766,14 +774,19 @@ def dispatch_due_social_jobs(*, run_id: str | None = None, limit: int | None = N
             ],
         }
 
-    recovered_unclaimed = _call_extracted_override(
-        "recover_stale_unclaimed_dispatched_jobs",
-        recover_stale_unclaimed_dispatched_jobs,
-        run_id=run_id,
-        limit=max(safe_limit, 25),
+    recovered_unclaimed = (
+        _call_extracted_override(
+            "recover_stale_unclaimed_dispatched_jobs",
+            recover_stale_unclaimed_dispatched_jobs,
+            run_id=run_id,
+            limit=max(safe_limit, 25),
+        )
+        if recover
+        else []
     )
 
-    candidates = legacy._list_candidate_jobs_for_modal_dispatch(run_id=run_id, limit=max(safe_limit * 4, 50))
+    candidate_limit = max(safe_limit * 4, 50) if recover else safe_limit
+    candidates = legacy._list_candidate_jobs_for_modal_dispatch(run_id=run_id, limit=candidate_limit)
     running_counts = legacy._current_modal_dispatch_running_counts()
     if len(running_counts) == 4:
         (
@@ -1208,6 +1221,29 @@ def _mark_claimed_runs_running(jobs: list[dict[str, Any]]) -> None:
         legacy._set_run_status(run_id, "running")
 
 
+def comments_run_has_due_jobs(run_id: str) -> bool:
+    """Check the run-scoped due predicate before running the full dispatcher.
+
+    Enqueue paths and the periodic sweep still own work becoming ready after this read.
+    """
+    try:
+        row = legacy.pg.fetch_one(
+            """
+            select exists (
+                select 1 from social.scrape_jobs
+                where run_id = %s::uuid
+                  and status in ('queued', 'pending', 'retrying')
+                  and available_at <= now()
+            ) as has_due_jobs
+            """,
+            [run_id],
+        )
+    except Exception as exc:  # noqa: BLE001 - keep dispatch if readiness cannot be established
+        logger.warning("comments_refill_due_check_failed run_id=%s failure_class=%s", run_id, type(exc).__name__)
+        return True
+    return not row or row.get("has_due_jobs") is not False
+
+
 def claim_and_process_social_job(*, job_id: str, worker_id: str, dispatch_token: str | None = None) -> dict[str, Any]:
     claim_started = monotonic()
     claimed = legacy._claim_job_by_id(
@@ -1227,7 +1263,18 @@ def claim_and_process_social_job(*, job_id: str, worker_id: str, dispatch_token:
     legacy._mark_claimed_modal_dispatch_running(claimed)
     result = _call_extracted_override("process_claimed_job", process_claimed_job, claimed, worker_id=worker_id)
     run_id = str(claimed.get("run_id") or "").strip() or None
-    _call_extracted_override("dispatch_due_social_jobs", dispatch_due_social_jobs, run_id=run_id, limit=1)
+    config = legacy._metadata_dict(claimed.get("config"))
+    drained_single_post = (
+        worker_id.startswith("modal:social-comments:")
+        and run_id is not None
+        and config.get("mode") == "single_post"
+        and config.get("comments_load_strategy") == "public_relay"
+        and isinstance(result, Mapping)
+        and result.get("status") == "completed"
+        and not comments_run_has_due_jobs(run_id)
+    )
+    if not drained_single_post:
+        _call_extracted_override("dispatch_due_social_jobs", dispatch_due_social_jobs, run_id=run_id, limit=1)
     return {
         "job_id": job_id,
         "claimed": True,

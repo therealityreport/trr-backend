@@ -71,6 +71,17 @@ the Instagram post URL. Preview and launch check for a saved post or catalog
 entry associated with the requested account. An unresolved target returns HTTP
 400 with `SOCIAL_ACCOUNT_COMMENTS_POST_NOT_FOUND`.
 
+### Single-post timing
+
+- Join Modal dispatch, claim, and exit logs by job ID. Compare dispatch to
+  claim separately from worker exit so refill time stays visible.
+- Use `metadata.timing.first_post_persisted_at` for the first successful
+  comment transaction commit acknowledgement. Row scrape timestamps are
+  assigned during the transaction and precede the commit.
+- Use `metadata.post_latency.samples` for fetch and database phase timings.
+  The fetcher reports public reply decisions and pacing in
+  `metadata.fetcher_runtime`. Unknown reply counts still require checks.
+
 ## Glossary
 
 | Term | Meaning |
