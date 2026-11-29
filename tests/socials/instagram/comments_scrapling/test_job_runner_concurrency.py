@@ -184,7 +184,7 @@ def _patch_runner(
     monkeypatch.setattr(repo, "_reconcile_post_comment_count", lambda **_kwargs: None)
 
 
-def _run_job(jr: Any, repo: Any, targets: list[str]) -> dict[str, Any]:
+def _run_job(jr: Any, repo: Any, targets: list[str], **config: Any) -> dict[str, Any]:
     return jr.run_instagram_comments_scrapling_job(
         {
             "id": "job-1",
@@ -198,10 +198,53 @@ def _run_job(jr: Any, repo: Any, targets: list[str]) -> dict[str, Any]:
                 "target_source_ids": targets,
                 "fetch_replies": False,
                 "comments_cancel_check_every_posts": 1,
+                **config,
             },
         },
         worker_id="worker-1",
     )
+
+
+@pytest.mark.parametrize(
+    ("verified", "reported", "mark_missing"), [(False, 1, False), (True, 2, False), (True, 1, True)]
+)
+def test_bounded_public_job_only_classifies_missing_with_verified_count_parity(
+    monkeypatch: pytest.MonkeyPatch, verified: bool, reported: int, mark_missing: bool
+) -> None:
+    from trr_backend.repositories import social_season_analytics as repo
+    from trr_backend.socials.instagram.comments_scrapling import job_runner as jr
+
+    events: list[str] = []
+    fetcher = _OverlapFetcher(events, [], delay_seconds=0)
+    _patch_runner(monkeypatch, jr, repo, fetcher=fetcher, finish_calls=[], progress_calls=[], events=events)
+    original_fetch = fetcher.fetch_comments_for_shortcode
+
+    async def fetch(shortcode: str, **kwargs: Any) -> InstagramCommentsFetchResult:
+        assert kwargs["verify_public_pagination"] is True
+        result = await original_fetch(shortcode, **kwargs)
+        result.reported_comment_count = reported
+        result.diagnostic_metadata = {
+            "public_comments": {
+                "pagination_verified": verified,
+                "classification": "public_complete" if verified else "public_partial",
+            }
+        }
+        return result
+
+    original_persist = jr.persist_instagram_comments_for_post
+    decisions: list[bool] = []
+
+    def persist(**kwargs: Any) -> PersistedInstagramComments:
+        assert [comment.comment_id for comment in kwargs["comments"]] == ["comment-A"]
+        decisions.append(kwargs["is_complete"])
+        return original_persist(**kwargs)
+
+    monkeypatch.setattr(fetcher, "fetch_comments_for_shortcode", fetch)
+    monkeypatch.setattr(jr, "persist_instagram_comments_for_post", persist)
+    monkeypatch.setattr(jr, "_comments_run_has_due_jobs", lambda _run_id: False)
+    job = _run_job(jr, repo, ["A"], mode="single_post", instagram_scrape_mode="public_first", max_comments_per_post=80)
+    assert job["status"] == "completed", job
+    assert decisions == [mark_missing]
 
 
 def test_comments_per_post_concurrency_env_defaults_and_clamps(monkeypatch: pytest.MonkeyPatch) -> None:

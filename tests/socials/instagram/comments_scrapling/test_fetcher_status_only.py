@@ -1712,6 +1712,24 @@ def test_verified_public_relay_preserves_rows_when_source_cannot_finish(monkeypa
         assert not result.retryable
 
 
+def test_verified_public_relay_keeps_valid_replies_from_malformed_child_page(monkeypatch):
+    payload = _relay_budget_page([_relay_budget_node("r1")], child=True, more=False).json()
+    next(iter(payload["data"].values()))["edges"].append({"node": {}})
+    result, calls = _run_public_budget_sample(
+        monkeypatch,
+        cap=10,
+        fetch_replies=True,
+        parent_pages=[_relay_budget_page([_relay_budget_node("p1", reply_count=None)], more=False)],
+        child_pages=[httpx.Response(200, json=payload)],
+        verify_public_pagination=True,
+        expected_count=2,
+    )
+    assert [kind for kind, _ in calls] == ["parent", "child"]
+    assert [reply.comment_id for reply in result.comments[0].replies] == ["r1"]
+    assert result.fetch_reason == "graphql_child_relay_unproved_pagination"
+    assert result.diagnostic_metadata["public_comments"]["pagination_verified"] is False
+
+
 @pytest.mark.parametrize("case", ["complete", "unknown", "preview", "conflict", "real_reply"])
 def test_single_post_public_relay_uses_only_proven_inline_replies(monkeypatch, case):
     monkeypatch.setenv("SOCIAL_INSTAGRAM_PUBLIC_COMMENTS_ZERO_REPLY_PROBE_LIMIT", "1")

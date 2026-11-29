@@ -7954,11 +7954,9 @@ class InstagramCommentsScraplingFetcher:
                         parent_comment_id=parent_comment_id,
                     )
                     accepted_child_pages += 1
-                    if verify_public_pagination and (
+                    unproved_edges = verify_public_pagination and (
                         not page_metadata.get("edges_valid") or page_metadata.get("edge_count") != len(page_comments)
-                    ):
-                        stop_reason = "graphql_child_relay_unproved_pagination"
-                        break
+                    )
                     if bounded_public:
                         page_comments = [
                             comment
@@ -7994,7 +7992,7 @@ class InstagramCommentsScraplingFetcher:
                         )
                     if strict_native_exhaustion or verify_public_pagination:
                         more = page_metadata.get("page_info", {}).get("has_next_page")
-                        if type(more) is not bool or (more and not next_cursor):
+                        if unproved_edges or type(more) is not bool or (more and not next_cursor):
                             stop_reason = "graphql_child_relay_unproved_pagination"
                             break
                     if reply_budget is not None and flattened_comment_count(child_comments) >= reply_budget:
