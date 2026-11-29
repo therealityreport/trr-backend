@@ -313,8 +313,13 @@ def test_dispatch_runtime_clears_expired_pause_for_global_dispatch_candidate(
     assert "resume_after_elapsed" in config_update
 
 
-def test_dispatch_runtime_recovers_comments_capacity_jobs(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("recover", [True, False])
+def test_dispatch_runtime_keeps_recovery_out_of_new_run_dispatch(
+    monkeypatch: pytest.MonkeyPatch, recover: bool
+) -> None:
     legacy = dispatch_runtime.legacy
+    recovery_calls = []
+    candidate_calls = []
 
     monkeypatch.setattr(legacy, "is_queue_enabled", lambda: True)
     monkeypatch.setattr(legacy, "is_modal_remote_executor_enabled", lambda: True)
@@ -322,23 +327,50 @@ def test_dispatch_runtime_recovers_comments_capacity_jobs(monkeypatch: pytest.Mo
     monkeypatch.setattr(
         legacy,
         "recover_failed_instagram_comments_capacity_jobs",
-        lambda **kwargs: [{"id": "job-capacity", "run_id": kwargs.get("run_id")}],
+        lambda **kwargs: recovery_calls.append("capacity") or [{"id": "job-capacity", "run_id": kwargs.get("run_id")}],
     )
-    monkeypatch.setattr(legacy, "recover_dispatch_blocked_no_progress_jobs", lambda **_kwargs: [])
-    monkeypatch.setattr(legacy, "recover_stale_unclaimed_dispatched_jobs", lambda **_kwargs: [])
+    monkeypatch.setattr(
+        legacy, "recover_dispatch_blocked_no_progress_jobs", lambda **_kwargs: recovery_calls.append("blocked") or []
+    )
+    monkeypatch.setattr(
+        legacy, "recover_stale_unclaimed_dispatched_jobs", lambda **_kwargs: recovery_calls.append("unclaimed") or []
+    )
     monkeypatch.setattr(
         legacy,
         "_modal_social_dispatch_resolution",
         lambda: {"resolved": True, "reason": None},
     )
-    monkeypatch.setattr(legacy, "_list_candidate_jobs_for_modal_dispatch", lambda **_kwargs: [])
+    monkeypatch.setattr(
+        legacy, "_list_candidate_jobs_for_modal_dispatch", lambda **kwargs: candidate_calls.append(kwargs) or []
+    )
     monkeypatch.setattr(legacy, "_current_modal_dispatch_running_counts", lambda: ({}, {}, {}, {}, {}))
     monkeypatch.setattr(legacy, "_touch_modal_social_dispatcher_heartbeat", lambda **_kwargs: {})
 
-    result = dispatch_runtime.dispatch_due_social_jobs(run_id="run-1", limit=1)
+    result = dispatch_runtime.dispatch_due_social_jobs(run_id="run-1", limit=1, recover=recover)
 
-    assert result["recovered_capacity_job_ids"] == ["job-capacity"]
+    assert result["recovered_capacity_job_ids"] == (["job-capacity"] if recover else [])
     assert result["dispatched_job_ids"] == []
+    assert candidate_calls == [{"run_id": "run-1", "limit": 50 if recover else 1}]
+    assert recovery_calls == (["capacity", "blocked", "unclaimed"] if recover else [])
+
+
+@pytest.mark.parametrize(
+    ("status", "due", "dispatched"),
+    [("completed", False, False), ("completed", True, True), ("retrying", False, True), ("failed", False, True)],
+)
+def test_single_post_dispatch_refill_preserves_due_and_recovery_work(monkeypatch, status, due, dispatched):
+    legacy = dispatch_runtime.legacy
+    calls = []
+    claimed = {"run_id": "run-1", "config": {"mode": "single_post", "comments_load_strategy": "public_relay"}}
+    monkeypatch.setattr(legacy, "_claim_job_by_id", lambda **_kwargs: claimed)
+    monkeypatch.setattr(legacy, "_set_run_status", lambda *_args: None)
+    monkeypatch.setattr(legacy, "_mark_claimed_modal_dispatch_running", lambda _job: None)
+    monkeypatch.setattr(legacy, "process_claimed_job", lambda _job, **_kwargs: {"status": status})
+    monkeypatch.setattr(legacy, "dispatch_due_social_jobs", lambda **kwargs: calls.append(kwargs))
+    monkeypatch.setattr(legacy.pg, "fetch_one", lambda _sql, _args: {"has_due_jobs": due})
+    result = dispatch_runtime.claim_and_process_social_job(job_id="job-1", worker_id="modal:social-comments:test")
+    assert result["job"]["status"] == status
+    assert calls == ([{"run_id": "run-1", "limit": 1}] if dispatched else [])
 
 
 def test_global_recover_and_dispatch_leaves_comments_capacity_to_run_scoped_dispatch(
@@ -568,15 +600,17 @@ def test_reconcile_terminal_modal_running_jobs_keeps_receipt_absent_success_unve
     monkeypatch.setattr(
         legacy,
         "inspect_modal_function_call",
-        lambda call_id, **kwargs: refreshed.append({"call_id": call_id, **kwargs})
-        or {
-            "function_call_id": "fc-success",
-            "status": "completed",
-            "raw_status": "success",
-            "checked_at": now.isoformat(),
-            "reason": None,
-            "task_id": None,
-        },
+        lambda call_id, **kwargs: (
+            refreshed.append({"call_id": call_id, **kwargs})
+            or {
+                "function_call_id": "fc-success",
+                "status": "completed",
+                "raw_status": "success",
+                "checked_at": now.isoformat(),
+                "reason": None,
+                "task_id": None,
+            }
+        ),
     )
     monkeypatch.setattr(
         legacy,

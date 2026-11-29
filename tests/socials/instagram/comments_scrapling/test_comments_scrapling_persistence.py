@@ -617,12 +617,16 @@ def test_no_season_persistence_metadata_flag_disabled_keeps_legacy_payload(
     assert "cursor_payload" not in payload["raw_data"]
 
 
-def test_partial_persistence_does_not_mark_missing_or_reconcile(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("complete", [False, True])
+def test_persistence_counts_once_after_missing_classification(monkeypatch: pytest.MonkeyPatch, complete: bool) -> None:
+    operations = []
     fake_repo = SimpleNamespace(
         _new_comment_persist_stats=lambda: {},
-        _mark_missing_comments_for_anchor=lambda **_kwargs: pytest.fail("partial scrape marked comments missing"),
-        _reconcile_post_comment_count=lambda **_kwargs: pytest.fail("partial scrape reconciled comment count"),
-        _count_stored_comments=lambda _post_ids, _platform, **_kwargs: {"post-1": 4},
+        _mark_missing_comments_for_anchor=lambda **_kwargs: operations.append("mark_missing") or 2,
+        _reconcile_post_comment_count=lambda **kwargs: operations.append(
+            ("reconcile", kwargs["active_instagram_comment_count"])
+        ),
+        _count_stored_comments=lambda _post_ids, _platform, **_kwargs: operations.append("count") or {"post-1": 4},
     )
 
     monkeypatch.setattr(persistence, "_load_repo_helpers", lambda: fake_repo)
@@ -639,11 +643,12 @@ def test_partial_persistence_does_not_mark_missing_or_reconcile(monkeypatch: pyt
         comments=[],
         run_id="run-1",
         job_id="job-1",
-        is_complete="false",  # type: ignore[arg-type]
+        is_complete=complete,
         conn=object(),
     )
 
-    assert result.comments_marked_missing == 0
+    assert result.comments_marked_missing == (2 if complete else 0)
+    assert operations == (["mark_missing", "count", ("reconcile", 4)] if complete else ["count"])
     assert result.stored_total_comments == 4
 
 
@@ -731,8 +736,9 @@ def _make_no_season_repo(captured_batches: list[list[dict[str, Any]]]) -> Simple
         ]
 
     return SimpleNamespace(
-        _column_exists=lambda _schema, _table, column: column
-        in {"parent_comment_external_id", "reply_depth", "source_snapshot_type"},
+        _column_exists=lambda _schema, _table, column: (
+            column in {"parent_comment_external_id", "reply_depth", "source_snapshot_type"}
+        ),
         _comment_lifecycle_supported=lambda table: table == "instagram_comments",
         _flatten_instagram_comment_tree=_flatten_with_depth,
         _new_comment_persist_stats=lambda: {},

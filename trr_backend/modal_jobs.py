@@ -1916,6 +1916,10 @@ def probe_twitter_public_search(query: str, provider: str = "lurkbird", capabili
 
 
 def _execute_social_job(job_id: str, *, worker_prefix: str, dispatch_token: str | None = None) -> dict[str, object]:
+    started_at = time.monotonic()
+    comments_worker = worker_prefix == "modal:social-comments"
+    if comments_worker:
+        logger.info("instagram_comments_worker_entered job_id=%s", job_id)
     from trr_backend.socials import social_season_analytics_impl as social_provider
     from trr_backend.socials.control_plane_bootstrap import register_social_control_plane_providers
 
@@ -1938,6 +1942,12 @@ def _execute_social_job(job_id: str, *, worker_prefix: str, dispatch_token: str 
         }
     finally:
         _close_db_pools_after_worker("social", job_id=job_id, worker_id=worker_id)
+        if comments_worker:
+            logger.info(
+                "instagram_comments_worker_exiting job_id=%s elapsed_ms=%d",
+                job_id,
+                (time.monotonic() - started_at) * 1000,
+            )
 
 
 @app.function(

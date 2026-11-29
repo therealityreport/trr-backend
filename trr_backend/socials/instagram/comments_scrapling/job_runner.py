@@ -4421,6 +4421,13 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
                     # treating it as a legitimate unknown-count. Added only on the
                     # degraded path so the common-path fetch contract is unchanged.
                     fetch_kwargs["expected_count_unknown"] = True
+                if (
+                    public_comments_mode
+                    and mode == "single_post"
+                    and len(target_source_ids) == 1
+                    and attempt_count <= 1
+                ):
+                    fetch_kwargs["use_embedded_reply_proof"] = True
                 target_metadata = target_metadata_by_shortcode.get(shortcode)
                 if target_metadata:
                     fetch_kwargs["target_metadata"] = dict(target_metadata)
@@ -5195,6 +5202,7 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
                 stored_coverage_auth_blocked_gap = False
                 missing_classified = 0
                 with pg.db_connection(label="instagram-comments-scrapling-persist") as persist_conn:
+                    checkout_finished_at = time.monotonic()
                     if should_poll_cancellation(index):
                         _raise_if_cancelled(
                             job_id=job_id,
@@ -5208,6 +5216,7 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
                         runtime_metadata=dict(fetcher.runtime_metadata),
                         conn=persist_conn,
                     )
+                    save_started_at = time.monotonic()
                     persisted = persist_instagram_comments_for_post(
                         account_handle=account_handle,
                         shortcode=shortcode,
@@ -5219,6 +5228,7 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
                         enable_media_followups=_config_truthy(config.get("comments_enable_media_followups")),
                         conn=persist_conn,
                     )
+                    save_finished_at = time.monotonic()
                     stored_coverage_complete = _persisted_comment_coverage_is_complete(
                         result=result,
                         stored_total_comments=persisted.stored_total_comments,
@@ -5252,6 +5262,7 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
                             platform="instagram",
                             post_db_id=persisted.post_id,
                             conn=persist_conn,
+                            active_instagram_comment_count=persisted.stored_total_comments,
                         )
                     if stored_coverage_reconciled_gap:
                         missing_classification_reason = "stored_comment_coverage_reconciled_gap"
@@ -5272,6 +5283,7 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
                             job_id=job_id,
                             reason=missing_classification_reason,
                         )
+                    audit_started_at = time.monotonic()
                     _insert_instagram_post_comments_audit(
                         conn=persist_conn,
                         run_id=run_id or None,
@@ -5286,7 +5298,11 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
                         fetched_total_count=observed_comment_count,
                         target_metadata=target_metadata_by_shortcode.get(shortcode) or {},
                     )
+                    commit_started_at = time.monotonic()
                     persist_conn.commit()
+                    commit_finished_at = time.monotonic()
+                    if first_post_persisted_at is None:
+                        first_post_persisted_at = lifecycle.now_utc()
                 saved_once_per_post_target_source_ids.append(shortcode)
                 _raise_if_job_lease_lost(
                     job_id=job_id,
@@ -5295,8 +5311,6 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
                 )
                 persist_elapsed_ms = int((time.monotonic() - persist_started_at) * 1000)
                 total_elapsed_ms = int((time.monotonic() - post_started_at) * 1000)
-                if first_post_persisted_at is None:
-                    first_post_persisted_at = lifecycle.now_utc()
                 persisted_reply_topology_complete = not _has_persisted_reply_topology_gap(
                     persisted.stored_reply_gap_total
                 )
@@ -5374,6 +5388,14 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
                         "shortcode": shortcode,
                         "fetch_elapsed_ms": fetch_elapsed_ms,
                         "persist_elapsed_ms": persist_elapsed_ms,
+                        "persist_checkout_ms": int((checkout_finished_at - persist_started_at) * 1000),
+                        "persist_prechecks_ms": int((save_started_at - checkout_finished_at) * 1000),
+                        "persist_comments_ms": int((save_finished_at - save_started_at) * 1000),
+                        "persist_coverage_ms": int((audit_started_at - save_finished_at) * 1000),
+                        "persist_audit_ms": int((commit_started_at - audit_started_at) * 1000),
+                        "persist_commit_ms": int((commit_finished_at - commit_started_at) * 1000),
+                        "persist_queries_ms": getattr(persisted, "query_timing_ms", None),
+                        "persist_after_commit_ms": int((time.monotonic() - commit_finished_at) * 1000),
                         "total_elapsed_ms": total_elapsed_ms,
                         "comments_fetched": observed_comment_count,
                         "observed_comment_count": observed_comment_count,
@@ -5611,7 +5633,18 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
         # cap (12 -> 15 -> 20 while blocked ratio stays low; back to 6 on spikes).
         # The ramp helper also refills queued jobs to the new cap, so it runs
         # before the generic auto-refill below. Best-effort and public-mode only.
-        if finish_accepted and public_comments_mode and run_id:
+        from trr_backend.socials.control_plane.dispatch_runtime import comments_run_has_due_jobs
+
+        drained_single_post = (
+            finish_accepted
+            and public_comments_mode
+            and mode == "single_post"
+            and bool(run_id)
+            and not comments_run_has_due_jobs(run_id)
+        )
+        if drained_single_post:
+            logger.info("instagram_comments_refill_skipped job_id=%s run_id=%s reason=no_due_jobs", job_id, run_id)
+        if finish_accepted and public_comments_mode and run_id and not drained_single_post:
             try:
                 _ramp_public_comments_worker_cap(run_id=run_id)
             except Exception:  # noqa: BLE001
@@ -5641,7 +5674,13 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
                         exc_info=True,
                     )
         auto_refill_limit = _comments_auto_refill_dispatch_limit(config)
-        if finish_accepted and auto_refill_limit > 0 and run_id and run_id not in followup_runs:
+        if (
+            finish_accepted
+            and auto_refill_limit > 0
+            and run_id
+            and run_id not in followup_runs
+            and not drained_single_post
+        ):
             try:
                 dispatch_result = _dispatch_due_social_jobs(run_id=run_id, limit=auto_refill_limit)
                 logger.info(

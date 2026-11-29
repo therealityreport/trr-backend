@@ -215,12 +215,17 @@ def dispatch_due_social_jobs(*, run_id: str | None = None, limit: int | None = N
     return impl(run_id=run_id, limit=limit)
 
 
-def _dispatch_due_social_jobs_in_background(*, run_id: str) -> None:
+def _dispatch_due_social_jobs_in_background(*, run_id: str, new_public_single_post: bool = False) -> None:
     """Run comments dispatch through the cap-aware owner from a background task."""
     normalized_run_id = str(run_id or "").strip()
     if normalized_run_id:
         try:
-            dispatch_due_social_jobs(run_id=normalized_run_id)
+            if new_public_single_post:
+                from trr_backend.socials.control_plane.dispatch_runtime import dispatch_due_social_jobs as dispatch
+
+                dispatch(run_id=normalized_run_id, limit=1, recover=False)
+            else:
+                dispatch_due_social_jobs(run_id=normalized_run_id)
         except Exception:
             logger.exception(
                 "[comments-dispatch] background dispatch failed: run_id=%s",

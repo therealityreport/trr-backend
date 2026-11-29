@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from time import monotonic
 from types import SimpleNamespace
 from typing import Any
 
@@ -73,6 +74,7 @@ class PersistedInstagramComments:
     stored_reply_gap_total: int = 0
     stored_reply_gap_parent_count: int = 0
     stored_reply_gap_samples: list[dict[str, Any]] | None = None
+    query_timing_ms: dict[str, int] | None = None
 
 
 @dataclass(slots=True)
@@ -600,6 +602,7 @@ def persist_instagram_comments_for_post(
                 conn=managed_conn,
             )
 
+    lookup_started = monotonic()
     repo = _load_repo_helpers()
     post_row = _materialize_instagram_post_for_comments(
         repo=repo,
@@ -614,6 +617,7 @@ def persist_instagram_comments_for_post(
     post_id = str(post_row.get("id") or "").strip()
     season_id = str(post_row.get("season_id") or "").strip() or None
 
+    upsert_started = monotonic()
     if season_id:
         context = repo.get_season_context(season_id, conn=conn)
         comments_upserted = repo._batch_upsert_instagram_comments(
@@ -642,24 +646,38 @@ def persist_instagram_comments_for_post(
             enable_media_followups=enable_media_followups,
             conn=conn,
         )
-    if isinstance(is_complete, bool) and is_complete:
+    upsert_finished = monotonic()
+    if is_complete is True:
         comments_marked_missing = repo._mark_missing_comments_for_anchor(
             platform="instagram",
             anchor_id=post_id,
             observed_comment_ids=observed_comment_ids,
             conn=conn,
         )
+    count_started = monotonic()
+    stored_total = repo._count_stored_comments([post_id], "instagram", conn=conn).get(post_id, 0)
+    reconcile_started = monotonic()
+    if is_complete is True:
         repo._reconcile_post_comment_count(
             platform="instagram",
             post_db_id=post_id,
             conn=conn,
+            active_instagram_comment_count=stored_total,
         )
 
-    stored_total = repo._count_stored_comments([post_id], "instagram", conn=conn).get(post_id, 0)
+    topology_started = monotonic()
     reply_topology = _load_persisted_instagram_reply_topology(repo=repo, post_id=post_id, conn=conn)
     return PersistedInstagramComments(
         post_id=post_id,
         stored_total_comments=int(stored_total or 0),
+        query_timing_ms={
+            "lookup": int((upsert_started - lookup_started) * 1000),
+            "upsert": int((upsert_finished - upsert_started) * 1000),
+            "mark_missing": int((count_started - upsert_finished) * 1000),
+            "active_count": int((reconcile_started - count_started) * 1000),
+            "reconcile": int((topology_started - reconcile_started) * 1000),
+            "reply_topology": int((monotonic() - topology_started) * 1000),
+        },
         comments_upserted=comments_upserted,
         comments_marked_missing=comments_marked_missing,
         comment_media_mirror_jobs_enqueued=int(persist_stats.get("comment_media_mirror_jobs_enqueued") or 0),

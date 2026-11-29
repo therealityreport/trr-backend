@@ -346,7 +346,16 @@ async def post_social_account_comments_scrape_route(
             }
         _clear_account_profile_caches()
         if queue_enabled and result.get("run_id"):
-            background_tasks.add_task(_dispatch_due_social_jobs_in_background, run_id=str(result["run_id"]))
+            dispatch_options = (
+                {"new_public_single_post": True}
+                if requires_modal_executor
+                and payload.mode == "single_post"
+                and payload.comments_load_strategy == "public_relay"
+                else {}
+            )
+            background_tasks.add_task(
+                _dispatch_due_social_jobs_in_background, run_id=str(result["run_id"]), **dispatch_options
+            )
         if not queue_enabled and result.get("run_id"):
             _start_runs_in_background(
                 [str(result["run_id"])],
