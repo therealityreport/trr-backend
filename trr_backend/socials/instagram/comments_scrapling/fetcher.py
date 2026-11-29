@@ -1533,6 +1533,7 @@ def _extract_graphql_connection_comments(
     return comments, {
         "payload_shape": _payload_shape(payload),
         "connection_found": True,
+        "edges_valid": isinstance(connection.get("edges"), list),
         "edge_count": len(rows),
         "top_level_count": len(comments),
         "flattened_count": flattened_comment_count(comments),
@@ -1586,6 +1587,7 @@ def _extract_graphql_child_connection_comments(
     return comments, {
         "payload_shape": _payload_shape(payload),
         "connection_found": True,
+        "edges_valid": isinstance(connection.get("edges"), list),
         "edge_count": len(rows),
         "reply_count": len(comments),
         "page_info": dict(page_info),
@@ -1651,6 +1653,7 @@ def _merge_bounded_public_comments(
     limit: int,
     fetch_replies: bool,
     existing_ids: set[str] | None = None,
+    dedupe_content: bool = True,
 ) -> tuple[int, int]:
     """Keep a unique total sample, reserving room for an advertised reply gap."""
     before_parents = len(comments)
@@ -1658,7 +1661,7 @@ def _merge_bounded_public_comments(
     if remaining == 0:
         return 0, 0
     candidates = list(comments)
-    _merge_unique_comments(candidates, page_comments, max_comments=0)
+    _merge_unique_comments(candidates, page_comments, max_comments=0, dedupe_content=dedupe_content)
     incoming = candidates[before_parents:]
     if (
         fetch_replies
@@ -3893,6 +3896,7 @@ class InstagramCommentsScraplingFetcher:
         public_relay_resume: Mapping[str, Any] | None = None,
         strict_native_exhaustion: bool = False,
         use_embedded_reply_proof: bool = False,
+        verify_public_pagination: bool = False,
     ) -> InstagramCommentsFetchResult:
         # Bug #2: accept the degraded-expected-counts signal from the job runner
         # (set when _load_expected_comment_counts hit a transient DB error) and
@@ -3918,6 +3922,7 @@ class InstagramCommentsScraplingFetcher:
             public_relay_resume=public_relay_resume,
             strict_native_exhaustion=strict_native_exhaustion,
             use_embedded_reply_proof=use_embedded_reply_proof,
+            verify_public_pagination=verify_public_pagination,
         )
         if expected_count_unknown and isinstance(result, InstagramCommentsFetchResult):
             meta = dict(result.diagnostic_metadata or {})
@@ -3947,6 +3952,7 @@ class InstagramCommentsScraplingFetcher:
         public_relay_resume: Mapping[str, Any] | None = None,
         strict_native_exhaustion: bool = False,
         use_embedded_reply_proof: bool = False,
+        verify_public_pagination: bool = False,
     ) -> InstagramCommentsFetchResult:
         requested_load_strategy = str(load_strategy or _COMMENTS_LOAD_STRATEGY_CURSOR_API).strip().lower()
         selected_load_strategy = normalize_comments_load_strategy(load_strategy)
@@ -4037,6 +4043,7 @@ class InstagramCommentsScraplingFetcher:
                 persisted_comments=persisted_top_level_comments if strict_native_exhaustion else None,
                 strict_native_exhaustion=strict_native_exhaustion,
                 fetch_replies=fetch_replies,
+                verify_public_pagination=verify_public_pagination,
                 use_embedded_reply_proof=(
                     use_embedded_reply_proof
                     and not strict_native_exhaustion
@@ -4076,6 +4083,23 @@ class InstagramCommentsScraplingFetcher:
                 max_comments=max_comments,
                 missing_replies=missing_reply_count(relay_comments),
             )
+            if verify_public_pagination:
+                verified = relay_metadata.get("native_complete") is True and not missing_reply_count(relay_comments)
+                classification = (
+                    "public_complete" if verified else "public_partial" if recovered_count else "public_blocked"
+                )
+                capped = public_comments_metadata["request_limit_reached"]
+                children = relay_metadata.get("child_comments") or {}
+                public_comments_metadata.update(
+                    pagination_verified=verified,
+                    source_exhausted=relay_metadata.get("top_level_exhausted") is True,
+                    classification=classification,
+                    limited_by_request=capped,
+                    fallback_blocked_reason=None if verified or capped else f"{classification}_public_recovery_pending",
+                    top_level_pages=len(relay_metadata.get("pages") or []),
+                    reply_threads_checked=children.get("parent_attempts", 0),
+                    reply_threads_verified=len(set(children.get("completed_parent_ids") or [])),
+                )
             classification = str(public_comments_metadata.get("classification") or "public_blocked")
             # Item 4 (shared contract): derive the REAL public block signal from
             # the relay terminal reason. A soft / close-enough miss (no genuine
@@ -6603,6 +6627,7 @@ class InstagramCommentsScraplingFetcher:
         strict_native_exhaustion: bool = False,
         fetch_replies: bool = True,
         use_embedded_reply_proof: bool = False,
+        verify_public_pagination: bool = False,
     ) -> tuple[list[InstagramComment], dict[str, Any]]:
         from .reply_scheduler import ReplyDeadlineExceeded
 
@@ -6828,6 +6853,7 @@ class InstagramCommentsScraplingFetcher:
                         strict_native_exhaustion=strict_native_exhaustion,
                         rejection_state=child_rejection_state,
                         embedded_reply_counts=embedded_counts_ref,
+                        verify_public_pagination=verify_public_pagination,
                     )
                     attempt_metadata["child_comments"] = child_metadata
                     child_block = child_metadata.get("block_reason") or child_metadata.get("reason")
@@ -6855,6 +6881,8 @@ class InstagramCommentsScraplingFetcher:
                             )
                             else str(child_metadata.get("reason") or "source_incomplete")
                         )
+                    if verify_public_pagination:
+                        return str(child_metadata.get("stop_reason") or terminal_reason)
                     if target_count is not None and flattened_comment_count(comments_ref) >= target_count:
                         attempt_ref["success"] = True
                         return "child_comments_target_reached"
@@ -7120,7 +7148,8 @@ class InstagramCommentsScraplingFetcher:
                             comments,
                             page_comments,
                             limit=max_comments,
-                            fetch_replies=fetch_replies,
+                            fetch_replies=fetch_replies and not verify_public_pagination,
+                            dedupe_content=not verify_public_pagination,
                         )
                     else:
                         appended = _merge_unique_comments(
@@ -7144,13 +7173,26 @@ class InstagramCommentsScraplingFetcher:
                     attempt["pages"] = page_index
                     attempt["comments"] = flattened_comment_count(comments)
 
-                    if strict_native_exhaustion:
+                    if strict_native_exhaustion or verify_public_pagination:
                         more = page_metadata.get("page_info", {}).get("has_next_page")
-                        if type(more) is not bool or (more and not next_cursor):
+                        if (
+                            type(more) is not bool
+                            or (more and not next_cursor)
+                            or (
+                                verify_public_pagination
+                                and (
+                                    not page_metadata.get("edges_valid")
+                                    or page_metadata.get("edge_count") != len(page_comments)
+                                )
+                            )
+                        ):
                             return comments, {"reason": "graphql_relay_unproved_pagination", **attempt_metadata}
+                    if verify_public_pagination and flattened_comment_count(comments) >= max_comments:
+                        return comments, {"reason": "max_comments_reached", **attempt_metadata}
                     children_hydrated = False
                     if (
                         bounded_public_replies
+                        and not verify_public_pagination
                         and fetch_replies
                         and flattened_comment_count(comments) < max_comments
                         and missing_reply_count(comments)
@@ -7159,9 +7201,13 @@ class InstagramCommentsScraplingFetcher:
                         children_hydrated = True
                         if attempt_metadata.get("block_reason"):
                             return comments, {"reason": child_reason, **attempt_metadata}
-                    if not strict_native_exhaustion and (
-                        (target_count is not None and flattened_comment_count(comments) >= target_count)
-                        or (bounded_public_replies and flattened_comment_count(comments) >= max_comments)
+                    if (
+                        not strict_native_exhaustion
+                        and not verify_public_pagination
+                        and (
+                            (target_count is not None and flattened_comment_count(comments) >= target_count)
+                            or (bounded_public_replies and flattened_comment_count(comments) >= max_comments)
+                        )
                     ):
                         terminal_reason = "graphql_relay_target_reached"
                         if not children_hydrated:
@@ -7173,17 +7219,21 @@ class InstagramCommentsScraplingFetcher:
                         return comments, {"reason": attempt["reason"], **attempt_metadata}
                     if not page_metadata.get("has_next_page") or not next_cursor:
                         terminal_reason = "pagination_complete" if comments else "graphql_relay_empty"
-                        if strict_native_exhaustion:
+                        if strict_native_exhaustion or verify_public_pagination:
                             terminal_reason = "pagination_complete"
+                        if verify_public_pagination:
+                            attempt_metadata["top_level_exhausted"] = True
                         if fetch_replies and not children_hydrated:
                             terminal_reason = await hydrate_child_comments(terminal_reason)
                         attempt["success"] = bool(comments)
                         attempt["reason"] = terminal_reason
                         return comments, {
                             "reason": attempt["reason"],
-                            "native_complete": strict_native_exhaustion
+                            "native_complete": (strict_native_exhaustion or verify_public_pagination)
                             and terminal_reason == "pagination_complete"
-                            and (attempt_metadata.get("child_comments") or {}).get("native_complete", True),
+                            and (attempt_metadata.get("child_comments") or {}).get(
+                                "native_complete", not verify_public_pagination
+                            ),
                             **attempt_metadata,
                         }
                     if next_cursor in seen_cursors:
@@ -7361,6 +7411,7 @@ class InstagramCommentsScraplingFetcher:
         strict_native_exhaustion: bool = False,
         rejection_state: dict[str, int] | None = None,
         embedded_reply_counts: Mapping[str, int | None] | None = None,
+        verify_public_pagination: bool = False,
     ) -> dict[str, Any]:
         from trr_backend.ingestion.reply_context import request_permit
 
@@ -7375,7 +7426,11 @@ class InstagramCommentsScraplingFetcher:
         )
 
         if not comments:
-            return {"attempted": False, "reason": "no_parent_comments", "native_complete": strict_native_exhaustion}
+            return {
+                "attempted": False,
+                "reason": "no_parent_comments",
+                "native_complete": strict_native_exhaustion or verify_public_pagination,
+            }
 
         child_deadline = deadline
         if child_deadline is None:
@@ -7495,16 +7550,19 @@ class InstagramCommentsScraplingFetcher:
             ):
                 self._public_reply_check_reasons["embedded_complete"] += 1
                 metadata["parents_skipped_without_reply_gap"] += 1
+                if verify_public_pagination:
+                    metadata["completed_parent_ids"].append(parent_comment_id)
                 return
             if (
                 not strict_native_exhaustion
+                and not verify_public_pagination
                 and not pending
                 and expected_replies > 0
                 and expected_replies <= observed_replies
             ):
                 metadata["parents_skipped_without_reply_gap"] += 1
                 return
-            if not strict_native_exhaustion and reported_replies == 0 and not pending:
+            if not strict_native_exhaustion and not verify_public_pagination and reported_replies == 0 and not pending:
                 if (
                     zero_count_probe_limit is not None
                     and metadata["zero_count_parent_probes"] >= zero_count_probe_limit
@@ -7901,6 +7959,9 @@ class InstagramCommentsScraplingFetcher:
                         parent_comment_id=parent_comment_id,
                     )
                     accepted_child_pages += 1
+                    unproved_edges = verify_public_pagination and (
+                        not page_metadata.get("edges_valid") or page_metadata.get("edge_count") != len(page_comments)
+                    )
                     if bounded_public:
                         page_comments = [
                             comment
@@ -7914,6 +7975,7 @@ class InstagramCommentsScraplingFetcher:
                             limit=reply_budget,
                             fetch_replies=False,
                             existing_ids=existing_reply_ids,
+                            dedupe_content=not verify_public_pagination,
                         )
                     else:
                         appended = _merge_unique_comments(
@@ -7933,9 +7995,9 @@ class InstagramCommentsScraplingFetcher:
                                 "has_end_cursor": bool(next_cursor),
                             }
                         )
-                    if strict_native_exhaustion:
+                    if strict_native_exhaustion or verify_public_pagination:
                         more = page_metadata.get("page_info", {}).get("has_next_page")
-                        if type(more) is not bool or (more and not next_cursor):
+                        if unproved_edges or type(more) is not bool or (more and not next_cursor):
                             stop_reason = "graphql_child_relay_unproved_pagination"
                             break
                     if reply_budget is not None and flattened_comment_count(child_comments) >= reply_budget:
@@ -8013,6 +8075,11 @@ class InstagramCommentsScraplingFetcher:
                     halted = True
                     return metadata
                 metadata["completed_parent_ids"].append(parent_comment_id)
+            elif verify_public_pagination:
+                if parent_complete:
+                    metadata["completed_parent_ids"].append(parent_comment_id)
+                else:
+                    metadata.setdefault("stop_reason", stop_reason or "graphql_child_relay_incomplete")
 
         dispatch_turns = {}
         refund_states = {}
@@ -8341,6 +8408,12 @@ class InstagramCommentsScraplingFetcher:
 
         metadata.setdefault("reason", "completed")
         metadata["flattened_count_after_children"] = flattened_comment_count(comments)
+        if verify_public_pagination:
+            metadata["native_complete"] = len(set(metadata["completed_parent_ids"])) == len(comments)
+            if not metadata["native_complete"]:
+                metadata.setdefault("stop_reason", str(metadata.get("reason") or "graphql_child_relay_incomplete"))
+                if metadata["stop_reason"] == "completed":
+                    metadata["stop_reason"] = "graphql_child_relay_incomplete"
         if strict_native_exhaustion:
             metadata["native_complete"] = (
                 not metadata["pending_parent_ids"]

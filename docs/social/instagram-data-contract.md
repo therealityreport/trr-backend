@@ -123,6 +123,12 @@ The current full comment path is `comments_rest` through the comments Scrapling 
 | Comment media | optional media nodes, `media_urls` | `media_urls`, hosted mirror fields | Public/admin curated for URLs; admin for mirror status | Only when present in full comments payloads. |
 | Pagination | `has_more_comments`, `has_more_headload_comments`, `next_min_id`, `next_max_id`, `has_more_tail_child_comments`, `next_min_child_cursor` | Job/run metadata and API pagination | Admin-only for raw cursors unless needed by client | Repeated cursor/page cap/deadline failures must be classified. |
 
+For bounded public single-post comments jobs, `pagination_verified` records whether
+Instagram explicitly ended the top-level pages and every reply thread was verified.
+A row cap, open cursor, or unresolved reply leaves coverage partial. The reported
+total and saved inventory remain separate. Missing-row classification requires
+verified pagination and agreement between reported and fetched totals.
+
 ## Adapter Alias Rules
 
 Apify/reference names are adapter aliases only:

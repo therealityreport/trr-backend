@@ -1544,7 +1544,7 @@ def test_public_relay_request_limit_is_partial_without_automatic_retry(missing_r
         fetcher._parser.session.close()
 
 
-def _relay_budget_node(identity, *, reply_count=0, previews=()):
+def _relay_budget_node(identity, *, reply_count: int | None = 0, previews=()):
     node = {
         "pk": identity,
         "text": f"comment {identity}",
@@ -1581,7 +1581,15 @@ def _relay_budget_page(nodes, *, child=False, more=True, cursor="next"):
 
 
 def _run_public_budget_sample(
-    monkeypatch, *, cap, fetch_replies, parent_pages, child_pages, use_embedded_reply_proof=False
+    monkeypatch,
+    *,
+    cap,
+    fetch_replies,
+    parent_pages,
+    child_pages,
+    use_embedded_reply_proof=False,
+    verify_public_pagination=False,
+    expected_count=1000,
 ):
     from trr_backend.socials.instagram.comments_scrapling import fetcher as module
 
@@ -1619,15 +1627,112 @@ def _run_public_budget_sample(
                 "AAAABC",
                 max_comments=cap,
                 fetch_replies=fetch_replies,
-                expected_comment_count=1000,
+                expected_comment_count=expected_count,
                 load_strategy="public_relay",
                 use_embedded_reply_proof=use_embedded_reply_proof,
+                verify_public_pagination=verify_public_pagination,
             )
         )
         return result, calls
     finally:
         asyncio.run(fetcher.aclose())
         fetcher._parser.session.close()
+
+
+@pytest.mark.parametrize("expected_count", [1, 2, 10, None])
+def test_verified_public_relay_drains_parents_and_replies_past_count(monkeypatch, expected_count):
+    first = _relay_budget_node("p1", reply_count=None)
+    second = _relay_budget_node("p2", reply_count=0)
+    second["edge_threaded_comments"] = {
+        "count": 0,
+        "edges": [],
+        "page_info": {"has_next_page": False, "end_cursor": None},
+    }
+    result, calls = _run_public_budget_sample(
+        monkeypatch,
+        cap=10,
+        fetch_replies=True,
+        parent_pages=[_relay_budget_page([first], cursor="parent-tail"), _relay_budget_page([second], more=False)],
+        child_pages=[
+            _relay_budget_page([_relay_budget_node("r1")], child=True, cursor="reply-tail"),
+            _relay_budget_page([], child=True, more=False),
+        ],
+        use_embedded_reply_proof=True,
+        verify_public_pagination=True,
+        expected_count=expected_count,
+    )
+    assert [(kind, variables.get("after")) for kind, variables in calls] == [
+        ("parent", None),
+        ("parent", "parent-tail"),
+        ("child", None),
+        ("child", "reply-tail"),
+    ]
+    assert [(c.comment_id, [r.comment_id for r in c.replies]) for c in result.comments] == [("p1", ["r1"]), ("p2", [])]
+    coverage = result.diagnostic_metadata["public_comments"]
+    assert coverage["pagination_verified"] is True
+    assert coverage["fallback_blocked_reason"] is None
+    assert coverage["top_level_pages"] == 2
+    assert coverage["reply_threads_checked"] == 1
+    assert coverage["reply_threads_verified"] == 2
+    assert not result.fetch_failed
+
+
+def test_verified_public_relay_keeps_capped_sample_partial(monkeypatch):
+    result, calls = _run_public_budget_sample(
+        monkeypatch,
+        cap=1,
+        fetch_replies=True,
+        parent_pages=[_relay_budget_page([_relay_budget_node("p1")])],
+        child_pages=[],
+        verify_public_pagination=True,
+        expected_count=1,
+    )
+    assert len(calls) == 1
+    assert result.fetch_reason == "max_comments_reached"
+    assert result.diagnostic_metadata["public_comments"]["pagination_verified"] is False
+    assert not result.retryable
+
+
+@pytest.mark.parametrize("failure", ["missing_page_info", "rate_limit"])
+def test_verified_public_relay_preserves_rows_when_source_cannot_finish(monkeypatch, failure):
+    page = _relay_budget_page([_relay_budget_node("p2")], more=False)
+    payload = page.json()
+    next(iter(payload["data"].values())).pop("page_info")
+    tail = httpx.Response(200, json=payload) if failure == "missing_page_info" else httpx.Response(429)
+    result, calls = _run_public_budget_sample(
+        monkeypatch,
+        cap=10,
+        fetch_replies=True,
+        parent_pages=[_relay_budget_page([_relay_budget_node("p1")]), tail],
+        child_pages=[],
+        verify_public_pagination=True,
+        expected_count=1,
+    )
+    assert len(calls) == 2
+    assert [c.comment_id for c in result.comments] == (["p1", "p2"] if failure == "missing_page_info" else ["p1"])
+    assert result.diagnostic_metadata["public_comments"]["pagination_verified"] is False
+    assert result.fetch_failed
+    if failure == "rate_limit":
+        assert result.public_block_signal == "http_429"
+        assert not result.retryable
+
+
+def test_verified_public_relay_keeps_valid_replies_from_malformed_child_page(monkeypatch):
+    payload = _relay_budget_page([_relay_budget_node("r1")], child=True, more=False).json()
+    next(iter(payload["data"].values()))["edges"].append({"node": {}})
+    result, calls = _run_public_budget_sample(
+        monkeypatch,
+        cap=10,
+        fetch_replies=True,
+        parent_pages=[_relay_budget_page([_relay_budget_node("p1", reply_count=None)], more=False)],
+        child_pages=[httpx.Response(200, json=payload)],
+        verify_public_pagination=True,
+        expected_count=2,
+    )
+    assert [kind for kind, _ in calls] == ["parent", "child"]
+    assert [reply.comment_id for reply in result.comments[0].replies] == ["r1"]
+    assert result.fetch_reason == "graphql_child_relay_unproved_pagination"
+    assert result.diagnostic_metadata["public_comments"]["pagination_verified"] is False
 
 
 @pytest.mark.parametrize("case", ["complete", "unknown", "preview", "conflict", "real_reply"])
