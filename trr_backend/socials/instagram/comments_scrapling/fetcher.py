@@ -3457,6 +3457,7 @@ class InstagramCommentsScraplingFetcher:
         )
         self._last_api_request_started_at = 0.0
         self._retry_reason_counts: dict[str, int] = {}
+        self._public_reply_check_reasons: Counter[str] = Counter()
         self._lane_diagnostics: dict[str, dict[str, Any]] = {}
         self._challenge_response_samples: list[dict[str, Any]] = []
         self._challenge_response_total_count = 0
@@ -3577,6 +3578,7 @@ class InstagramCommentsScraplingFetcher:
             "proxy_cdn_bytes_leak_by_host": dict(sorted(self._proxy_cdn_bytes_leak_by_host.items())),
             "network_policy": self._network_policy.to_metadata(),
             "retry_reason_counts": dict(sorted(self._retry_reason_counts.items())),
+            "public_reply_check_reasons": dict(self._public_reply_check_reasons),
             "lane_diagnostics": {lane: dict(metadata) for lane, metadata in sorted(self._lane_diagnostics.items())},
             "challenge_responses": {
                 "samples": list(self._challenge_response_samples),
@@ -3890,6 +3892,7 @@ class InstagramCommentsScraplingFetcher:
         pending_reply_parent_ids: tuple[str, ...] = (),
         public_relay_resume: Mapping[str, Any] | None = None,
         strict_native_exhaustion: bool = False,
+        use_embedded_reply_proof: bool = False,
     ) -> InstagramCommentsFetchResult:
         # Bug #2: accept the degraded-expected-counts signal from the job runner
         # (set when _load_expected_comment_counts hit a transient DB error) and
@@ -3914,6 +3917,7 @@ class InstagramCommentsScraplingFetcher:
             pending_reply_parent_ids=pending_reply_parent_ids,
             public_relay_resume=public_relay_resume,
             strict_native_exhaustion=strict_native_exhaustion,
+            use_embedded_reply_proof=use_embedded_reply_proof,
         )
         if expected_count_unknown and isinstance(result, InstagramCommentsFetchResult):
             meta = dict(result.diagnostic_metadata or {})
@@ -3942,6 +3946,7 @@ class InstagramCommentsScraplingFetcher:
         pending_reply_parent_ids: tuple[str, ...] = (),
         public_relay_resume: Mapping[str, Any] | None = None,
         strict_native_exhaustion: bool = False,
+        use_embedded_reply_proof: bool = False,
     ) -> InstagramCommentsFetchResult:
         requested_load_strategy = str(load_strategy or _COMMENTS_LOAD_STRATEGY_CURSOR_API).strip().lower()
         selected_load_strategy = normalize_comments_load_strategy(load_strategy)
@@ -4032,6 +4037,14 @@ class InstagramCommentsScraplingFetcher:
                 persisted_comments=persisted_top_level_comments if strict_native_exhaustion else None,
                 strict_native_exhaustion=strict_native_exhaustion,
                 fetch_replies=fetch_replies,
+                use_embedded_reply_proof=(
+                    use_embedded_reply_proof
+                    and not strict_native_exhaustion
+                    and not top_level_cursor
+                    and not pending_reply_parent_ids
+                    and not reply_resume_cursors
+                    and not public_relay_resume
+                ),
             )
             if strict_native_exhaustion:
                 reason = str(relay_metadata.get("reason") or "source_incomplete")
@@ -6589,6 +6602,7 @@ class InstagramCommentsScraplingFetcher:
         persisted_comments: list[InstagramComment] | None = None,
         strict_native_exhaustion: bool = False,
         fetch_replies: bool = True,
+        use_embedded_reply_proof: bool = False,
     ) -> tuple[list[InstagramComment], dict[str, Any]]:
         from .reply_scheduler import ReplyDeadlineExceeded
 
@@ -6787,12 +6801,14 @@ class InstagramCommentsScraplingFetcher:
                 attempt_metadata["attempts"].append(attempt)
 
                 bounded_public_replies = not strict_native_exhaustion and not relay_is_logged_in and max_comments > 0
+                embedded_reply_counts: dict[str, int | None] = {}
 
                 async def hydrate_child_comments(
                     terminal_reason: str,
                     *,
                     attempt_ref: dict[str, Any] = attempt,
                     comments_ref: list[InstagramComment] = comments,
+                    embedded_counts_ref: Mapping[str, int | None] = embedded_reply_counts,
                 ) -> str:
                     if not fetch_replies:
                         return terminal_reason
@@ -6811,6 +6827,7 @@ class InstagramCommentsScraplingFetcher:
                         durable_resume=resume.get("replies") if strict_native_exhaustion else None,
                         strict_native_exhaustion=strict_native_exhaustion,
                         rejection_state=child_rejection_state,
+                        embedded_reply_counts=embedded_counts_ref,
                     )
                     attempt_metadata["child_comments"] = child_metadata
                     child_block = child_metadata.get("block_reason") or child_metadata.get("reason")
@@ -7066,18 +7083,37 @@ class InstagramCommentsScraplingFetcher:
                         shortcode=normalized_shortcode,
                         post_url=post_url,
                     )
-                    if strict_native_exhaustion:
-                        connection = payload.get("data", {}).get(
-                            "xdt_api__v1__media__media_id__comments__connection", {}
+                    if strict_native_exhaustion or (bounded_public_replies and use_embedded_reply_proof):
+                        data = payload.get("data")
+                        connection = (
+                            data.get("xdt_api__v1__media__media_id__comments__connection")
+                            if isinstance(data, Mapping)
+                            else None
                         )
-                        replies = resume.setdefault("replies", {})
-                        for edge in connection.get("edges", []):
-                            native_node = edge["node"]
+                        native_edges = connection.get("edges") if isinstance(connection, Mapping) else None
+                        for edge in native_edges if isinstance(native_edges, list) else ():
+                            native_node = edge.get("node") if isinstance(edge, Mapping) else None
+                            if not isinstance(native_node, Mapping):
+                                continue
                             identity = _graphql_comment_id(native_node)
-                            # Do not replace an exact saved query, recovery or
-                            # same-session completion with a sparse duplicate.
-                            if identity not in replies and native_embedded_reply_complete(native_node):
-                                replies[identity] = {"exhausted": True, "embedded_complete": True}
+                            if not identity:
+                                continue
+                            complete = native_embedded_reply_complete(native_node)
+                            if strict_native_exhaustion:
+                                replies = resume.setdefault("replies", {})
+                                if identity not in replies and complete:
+                                    replies[identity] = {"exhausted": True, "embedded_complete": True}
+                            else:
+                                # A duplicate or ambiguous cursor invalidates the inline proof.
+                                thread = _graphql_comment_reply_edge(native_node)
+                                has_cursor = (
+                                    complete and bool(thread["page_info"].get("end_cursor")) and not thread["edges"]
+                                )
+                                embedded_reply_counts[identity] = (
+                                    thread["count"]
+                                    if complete and not has_cursor and identity not in embedded_reply_counts
+                                    else None
+                                )
                     reply_slots_reserved = 0
                     if bounded_public_replies:
                         appended, reply_slots_reserved = _merge_bounded_public_comments(
@@ -7324,6 +7360,7 @@ class InstagramCommentsScraplingFetcher:
         durable_resume: Mapping[str, Any] | None = None,
         strict_native_exhaustion: bool = False,
         rejection_state: dict[str, int] | None = None,
+        embedded_reply_counts: Mapping[str, int | None] | None = None,
     ) -> dict[str, Any]:
         from trr_backend.ingestion.reply_context import request_permit
 
@@ -7449,6 +7486,16 @@ class InstagramCommentsScraplingFetcher:
                 ):
                     return
             pending = strict_native_exhaustion and lane_resume.get("pending") is True
+            embedded_count = (embedded_reply_counts or {}).get(parent_comment_id)
+            if (
+                not strict_native_exhaustion
+                and not relay_is_logged_in
+                and embedded_count is not None
+                and reported_replies == observed_replies == embedded_count
+            ):
+                self._public_reply_check_reasons["embedded_complete"] += 1
+                metadata["parents_skipped_without_reply_gap"] += 1
+                return
             if (
                 not strict_native_exhaustion
                 and not pending
@@ -7471,6 +7518,13 @@ class InstagramCommentsScraplingFetcher:
                 metadata["rejection_circuit_open"] = True
                 return
             metadata["parent_attempts"] += 1
+            self._public_reply_check_reasons[
+                "unknown_count"
+                if reported_replies is None
+                else "diagnostic_zero"
+                if reported_replies == 0
+                else "reported_gap"
+            ] += 1
             if len(metadata["parent_attempt_ids"]) < _STATUS_ONLY_METADATA_MAX_ITEMS:
                 metadata["parent_attempt_ids"].append(parent_comment_id)
             self._record_lane_diagnostic(

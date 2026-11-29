@@ -4421,6 +4421,13 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
                     # treating it as a legitimate unknown-count. Added only on the
                     # degraded path so the common-path fetch contract is unchanged.
                     fetch_kwargs["expected_count_unknown"] = True
+                if (
+                    public_comments_mode
+                    and mode == "single_post"
+                    and len(target_source_ids) == 1
+                    and attempt_count <= 1
+                ):
+                    fetch_kwargs["use_embedded_reply_proof"] = True
                 target_metadata = target_metadata_by_shortcode.get(shortcode)
                 if target_metadata:
                     fetch_kwargs["target_metadata"] = dict(target_metadata)

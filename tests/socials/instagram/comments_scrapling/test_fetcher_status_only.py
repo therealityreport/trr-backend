@@ -1580,7 +1580,9 @@ def _relay_budget_page(nodes, *, child=False, more=True, cursor="next"):
     )
 
 
-def _run_public_budget_sample(monkeypatch, *, cap, fetch_replies, parent_pages, child_pages):
+def _run_public_budget_sample(
+    monkeypatch, *, cap, fetch_replies, parent_pages, child_pages, use_embedded_reply_proof=False
+):
     from trr_backend.socials.instagram.comments_scrapling import fetcher as module
 
     calls = []
@@ -1619,12 +1621,45 @@ def _run_public_budget_sample(monkeypatch, *, cap, fetch_replies, parent_pages, 
                 fetch_replies=fetch_replies,
                 expected_comment_count=1000,
                 load_strategy="public_relay",
+                use_embedded_reply_proof=use_embedded_reply_proof,
             )
         )
         return result, calls
     finally:
         asyncio.run(fetcher.aclose())
         fetcher._parser.session.close()
+
+
+@pytest.mark.parametrize("case", ["complete", "unknown", "preview", "conflict", "real_reply"])
+def test_single_post_public_relay_uses_only_proven_inline_replies(monkeypatch, case):
+    monkeypatch.setenv("SOCIAL_INSTAGRAM_PUBLIC_COMMENTS_ZERO_REPLY_PROBE_LIMIT", "1")
+    parent = _relay_budget_node("p1", reply_count={"unknown": None, "conflict": 1, "real_reply": 1}.get(case, 0))
+    if case in {"complete", "conflict", "preview"}:
+        parent["edge_threaded_comments"] = {
+            "count": 0,
+            "edges": [],
+            "page_info": {"has_next_page": case == "preview", "end_cursor": "next" if case == "preview" else None},
+        }
+    replies = [_relay_budget_node("r1")] if case in {"conflict", "real_reply"} else []
+
+    def run(enabled):
+        return _run_public_budget_sample(
+            monkeypatch,
+            cap=5,
+            fetch_replies=True,
+            parent_pages=[_relay_budget_page([parent], more=False)],
+            child_pages=[_relay_budget_page(replies, child=True, more=False)],
+            use_embedded_reply_proof=enabled,
+        )
+
+    before, before_calls = run(False)
+    after, after_calls = run(True)
+    assert [kind for kind, _ in before_calls] == ["parent", "child"]
+    assert [kind for kind, _ in after_calls] == (["parent"] if case == "complete" else ["parent", "child"])
+    assert [(c.comment_id, [r.comment_id for r in c.replies]) for c in before.comments] == [
+        (c.comment_id, [r.comment_id for r in c.replies]) for c in after.comments
+    ]
+    assert (before.fetch_failed, before.retryable) == (after.fetch_failed, after.retryable)
 
 
 @pytest.mark.parametrize("cap", [1, 2, 100])
