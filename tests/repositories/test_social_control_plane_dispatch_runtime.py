@@ -600,15 +600,17 @@ def test_reconcile_terminal_modal_running_jobs_keeps_receipt_absent_success_unve
     monkeypatch.setattr(
         legacy,
         "inspect_modal_function_call",
-        lambda call_id, **kwargs: refreshed.append({"call_id": call_id, **kwargs})
-        or {
-            "function_call_id": "fc-success",
-            "status": "completed",
-            "raw_status": "success",
-            "checked_at": now.isoformat(),
-            "reason": None,
-            "task_id": None,
-        },
+        lambda call_id, **kwargs: (
+            refreshed.append({"call_id": call_id, **kwargs})
+            or {
+                "function_call_id": "fc-success",
+                "status": "completed",
+                "raw_status": "success",
+                "checked_at": now.isoformat(),
+                "reason": None,
+                "task_id": None,
+            }
+        ),
     )
     monkeypatch.setattr(
         legacy,

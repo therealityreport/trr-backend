@@ -736,8 +736,9 @@ def _make_no_season_repo(captured_batches: list[list[dict[str, Any]]]) -> Simple
         ]
 
     return SimpleNamespace(
-        _column_exists=lambda _schema, _table, column: column
-        in {"parent_comment_external_id", "reply_depth", "source_snapshot_type"},
+        _column_exists=lambda _schema, _table, column: (
+            column in {"parent_comment_external_id", "reply_depth", "source_snapshot_type"}
+        ),
         _comment_lifecycle_supported=lambda table: table == "instagram_comments",
         _flatten_instagram_comment_tree=_flatten_with_depth,
         _new_comment_persist_stats=lambda: {},
