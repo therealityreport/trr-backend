@@ -9314,10 +9314,28 @@ def test_preview_social_account_comments_scrape_rejects_disabled_single_session_
     assert "single_session_load_all is disabled" in str(exc_info.value)
 
 
+@pytest.mark.parametrize("catalog_only", [False, True])
 def test_preview_social_account_comments_scrape_reports_single_session_post_metadata(
     monkeypatch: pytest.MonkeyPatch,
+    catalog_only: bool,
 ) -> None:
+    from trr_backend.socials.instagram.comments_scrapling import persistence as comments_persistence
+
+    conn = object()
     monkeypatch.setenv("SOCIAL_INSTAGRAM_COMMENTS_SINGLE_SESSION_LOAD_ALL_ENABLED", "true")
+    monkeypatch.setattr(social_repo.pg, "db_read_connection", lambda **_kwargs: nullcontext(conn))
+    monkeypatch.setattr(
+        comments_persistence,
+        "find_instagram_post_for_comments",
+        lambda **_kwargs: None if catalog_only else {"id": "post-1"},
+    )
+    monkeypatch.setattr(social_repo, "_fetch_shared_catalog_rows", lambda *_args, **_kwargs: [])
+
+    def find_catalog_post(**kwargs: Any) -> dict[str, Any]:
+        assert kwargs == {"account_handle": "thetraitorsus", "shortcode": "C123", "conn": conn}
+        return {"source_id": "C123"}
+
+    monkeypatch.setattr(comments_persistence, "_find_instagram_catalog_post_for_comments", find_catalog_post)
 
     payload = social_repo.preview_social_account_comments_scrape(
         "instagram",
@@ -9328,6 +9346,8 @@ def test_preview_social_account_comments_scrape_reports_single_session_post_meta
     )
 
     assert payload["dry_run"] is True
+    assert payload["target_source_ids_count"] == 1
+    assert payload["sample_target_source_ids"] == ["C123"]
     assert payload["comments_load_strategy"] == "single_session_load_all"
     assert payload["comments_session_scope"] == "post_continuous"
     assert payload["comments_internal_pagination"] == "cursor_preserved"
@@ -9337,6 +9357,22 @@ def test_preview_social_account_comments_scrape_reports_single_session_post_meta
     assert payload["recommended_comments_shard_count"] == 1
     assert payload["single_session_enabled"] is True
     assert payload["strategy_warnings"] == []
+
+
+def test_preview_social_account_comments_scrape_preserves_lookup_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    from trr_backend.socials.instagram.comments_scrapling import persistence as comments_persistence
+
+    monkeypatch.setattr(social_repo.pg, "db_read_connection", lambda **_kwargs: nullcontext(object()))
+
+    def fail_lookup(**_kwargs: Any) -> None:
+        raise ConnectionError("database read failed")
+
+    monkeypatch.setattr(comments_persistence, "find_instagram_comment_target", fail_lookup)
+
+    with pytest.raises(ConnectionError, match="database read failed"):
+        social_repo.preview_social_account_comments_scrape(
+            "instagram", "thetraitorsus", mode="single_post", source_id="ABC123"
+        )
 
 
 def test_preview_social_account_comments_scrape_single_session_profile_forces_one_shard(
@@ -10860,13 +10896,28 @@ def test_start_social_account_comments_scrape_single_session_profile_uses_one_jo
     assert created_jobs[0]["config"]["comments_shard_target_count"] == 10
 
 
-def test_start_social_account_comments_scrape_does_not_shard_single_post(
+@pytest.mark.parametrize(
+    ("account", "source_id", "match"),
+    [
+        ("thetraitorsus", "ABC123", True),
+        ("thetraitorsus", "4009244900376844739", False),
+        ("bravotv", "ABC123", False),
+    ],
+)
+def test_start_social_account_comments_scrape_validates_single_post_and_queues_one_job(
     monkeypatch: pytest.MonkeyPatch,
+    account: str,
+    source_id: str,
+    match: bool,
 ) -> None:
+    from trr_backend.socials.instagram.comments_scrapling import persistence as comments_persistence
+
     created_jobs: list[dict[str, Any]] = []
+    conn = object()
 
     monkeypatch.setenv("SOCIAL_INSTAGRAM_COMMENTS_PROFILE_SHARD_COUNT", "8")
-    monkeypatch.setattr(social_repo.pg, "db_connection", lambda **_kwargs: nullcontext(object()))
+    monkeypatch.setattr(social_repo.pg, "db_connection", lambda **_kwargs: nullcontext(conn))
+    monkeypatch.setattr(social_repo.pg, "db_read_connection", lambda **_kwargs: nullcontext(conn))
     monkeypatch.setattr(social_repo.pg, "db_cursor", lambda conn=None, **_kwargs: nullcontext(object()))
     monkeypatch.setattr(
         social_repo.pg,
@@ -10878,7 +10929,20 @@ def test_start_social_account_comments_scrape_does_not_shard_single_post(
         ),
     )
     monkeypatch.setattr(social_repo, "_assert_social_account_profile_exists", lambda *_args, **_kwargs: [{}])
-    monkeypatch.setattr(social_repo, "get_active_social_account_comments_run", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        social_repo,
+        "get_active_social_account_comments_run",
+        lambda *_args, **_kwargs: None if match else {"run_id": "active-run"},
+    )
+    monkeypatch.setattr(
+        comments_persistence,
+        "find_instagram_post_for_comments",
+        lambda *, account_handle, shortcode, conn: (
+            {"id": "post-1"} if (account_handle, shortcode) == ("thetraitorsus", "ABC123") else None
+        ),
+    )
+    monkeypatch.setattr(social_repo, "_fetch_shared_catalog_rows", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(comments_persistence, "_find_instagram_catalog_post_for_comments", lambda **_kwargs: None)
     monkeypatch.setattr(social_repo, "is_queue_enabled", lambda: True)
     monkeypatch.setattr(social_repo, "is_modal_remote_executor_enabled", lambda: True)
     monkeypatch.setattr(social_repo, "assert_worker_available_when_queue_enabled", lambda **_kwargs: None)
@@ -10890,11 +10954,32 @@ def test_start_social_account_comments_scrape_does_not_shard_single_post(
     )
     monkeypatch.setattr(social_repo, "dispatch_due_social_jobs", lambda **_kwargs: {"dispatched_job_ids": []})
 
+    if not match:
+
+        def unexpected_side_effect(*_args: Any, **_kwargs: Any) -> None:
+            pytest.fail("An unresolved single post must not create, dispatch, or cancel jobs")
+
+        monkeypatch.setattr(social_repo, "_create_run", unexpected_side_effect)
+        monkeypatch.setattr(social_repo, "dispatch_due_social_jobs", unexpected_side_effect)
+        monkeypatch.setattr(social_repo, "cancel_social_account_comments_run", unexpected_side_effect)
+        with pytest.raises(social_repo.SocialIngestValidationError) as preview_error:
+            social_repo.preview_social_account_comments_scrape(
+                "instagram", account, mode="single_post", source_id=source_id
+            )
+        with pytest.raises(social_repo.SocialIngestValidationError) as launch_error:
+            social_repo.start_social_account_comments_scrape(
+                "instagram", account, mode="single_post", source_id=source_id, cancel_active_before_relaunch=True
+            )
+        assert preview_error.value.code == launch_error.value.code == "SOCIAL_ACCOUNT_COMMENTS_POST_NOT_FOUND"
+        assert "shortcode from the post URL" in str(launch_error.value)
+        assert created_jobs == []
+        return
+
     payload = social_repo.start_social_account_comments_scrape(
         "instagram",
-        "thetraitorsus",
+        account,
         mode="single_post",
-        source_id="ABC123",
+        source_id=source_id,
         reserved_db_session_capacity={"available": True, "blocked": False},
     )
 

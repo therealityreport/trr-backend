@@ -66,6 +66,11 @@ Scrapling / Patchright stack cannot take down the posts pipeline, and a
 stale Instagram cookie manifests as a single failed job rather than a
 cross-lane outage.
 
+For `mode: "single_post"`, set `source_id` to the case-sensitive shortcode in
+the Instagram post URL. Preview and launch check for a saved post or catalog
+entry associated with the requested account. An unresolved target returns HTTP
+400 with `SOCIAL_ACCOUNT_COMMENTS_POST_NOT_FOUND`.
+
 ## Glossary
 
 | Term | Meaning |

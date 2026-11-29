@@ -2,10 +2,12 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from api.auth import require_internal_admin
 from api.main import app
+from trr_backend.socials.control_plane.runtime import SocialIngestValidationError
 
 
 def test_comments_scrape_body_dry_run_uses_preview_without_enqueue(monkeypatch) -> None:
@@ -88,3 +90,33 @@ def test_comments_scrape_body_dry_run_uses_preview_without_enqueue(monkeypatch) 
         "date_start": "2026-01-01",
         "date_end": "2027-01-01",
     }
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_single_post_comments_scrape_exposes_saved_post_validation_error(monkeypatch, dry_run: bool) -> None:
+    from api.routers.socials import profile_comments
+    from trr_backend.socials.pipelines.comments import instagram
+
+    message = "No saved Instagram post for this account matches source_id. Use the shortcode from the post URL."
+
+    def reject_source_id(**kwargs: Any) -> None:
+        assert kwargs["source_id"] == "4009244900376844739"
+        raise SocialIngestValidationError("SOCIAL_ACCOUNT_COMMENTS_POST_NOT_FOUND", message)
+
+    monkeypatch.setattr(instagram, "preview_social_account_comments_scrape", reject_source_id)
+    monkeypatch.setattr(instagram, "start_social_account_comments_scrape", reject_source_id)
+    monkeypatch.setattr(
+        profile_comments,
+        "_resolve_social_account_comments_route_execution",
+        lambda **_kwargs: {"queue_enabled": True, "used_inline_fallback": False, "requires_modal_executor": True},
+    )
+    monkeypatch.setenv("TRR_INSTAGRAM_INGESTION_ENABLED", "0")
+    monkeypatch.setitem(app.dependency_overrides, require_internal_admin, lambda: {"role": "admin"})
+
+    response = TestClient(app).post(
+        "/api/v1/admin/socials/profiles/instagram/bravotv/comments/scrape",
+        json={"mode": "single_post", "source_id": "4009244900376844739", "dry_run": dry_run},
+    )
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == {"code": "SOCIAL_ACCOUNT_COMMENTS_POST_NOT_FOUND", "message": message}
