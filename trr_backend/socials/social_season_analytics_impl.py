@@ -19911,6 +19911,7 @@ def _reconcile_post_comment_count(
     platform: str,
     post_db_id: str,
     conn: Any | None = None,
+    active_instagram_comment_count: int | None = None,
 ) -> int | None:
     """
     After a complete comment fetch, reconcile the post's comments_count
@@ -20075,18 +20076,21 @@ def _reconcile_post_comment_count(
 
     if normalized_platform == "instagram":
         comment_table = "instagram_comments"
-        active_filter = "and c.is_missing = false" if _comment_lifecycle_supported(comment_table) else ""
+        active_count = active_instagram_comment_count
         with pg.db_cursor(conn=conn) as cur:
-            count_row = pg.fetch_one_with_cursor(
-                cur,
-                f"""
-                select count(*)::int as active_count
-                from social.{comment_table} c
-                where c.post_id = %s::uuid
-                  {active_filter}
-                """,
-                [post_db_id],
-            )
+            if active_count is None:
+                active_filter = "and c.is_missing = false" if _comment_lifecycle_supported(comment_table) else ""
+                count_row = pg.fetch_one_with_cursor(
+                    cur,
+                    f"""
+                    select count(*)::int as active_count
+                    from social.{comment_table} c
+                    where c.post_id = %s::uuid
+                      {active_filter}
+                    """,
+                    [post_db_id],
+                )
+                active_count = int((count_row or {}).get("active_count") or 0)
             current_row = pg.fetch_one_with_cursor(
                 cur,
                 f"""
@@ -20103,7 +20107,6 @@ def _reconcile_post_comment_count(
                 """,
                 [post_db_id],
             )
-        active_count = int((count_row or {}).get("active_count") or 0)
         current_count = int((current_row or {}).get("comments_count") or 0)
         post_reported_count = int((current_row or {}).get("post_reported_count") or 0)
         shortcode = str((current_row or {}).get("shortcode") or "").strip()

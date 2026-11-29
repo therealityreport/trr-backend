@@ -5262,6 +5262,7 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
                             platform="instagram",
                             post_db_id=persisted.post_id,
                             conn=persist_conn,
+                            active_instagram_comment_count=persisted.stored_total_comments,
                         )
                     if stored_coverage_reconciled_gap:
                         missing_classification_reason = "stored_comment_coverage_reconciled_gap"
@@ -5393,6 +5394,7 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
                         "persist_coverage_ms": int((audit_started_at - save_finished_at) * 1000),
                         "persist_audit_ms": int((commit_started_at - audit_started_at) * 1000),
                         "persist_commit_ms": int((commit_finished_at - commit_started_at) * 1000),
+                        "persist_queries_ms": getattr(persisted, "query_timing_ms", None),
                         "persist_after_commit_ms": int((time.monotonic() - commit_finished_at) * 1000),
                         "total_elapsed_ms": total_elapsed_ms,
                         "comments_fetched": observed_comment_count,
