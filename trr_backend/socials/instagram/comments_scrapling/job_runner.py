@@ -627,6 +627,9 @@ def _comments_scrape_is_complete(
         return False
     if _result_parentless_reply_ids(result):
         return False
+    public_coverage = _fetch_result_public_comments_metadata(result)
+    if "pagination_verified" in public_coverage:
+        return public_coverage["pagination_verified"] is True
     reported_comment_count = _extract_reported_comment_count(result)
     observed_comment_count = _extract_observed_comment_count(result)
     if reported_comment_count is not None and observed_comment_count >= reported_comment_count:
@@ -3390,6 +3393,13 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
     comments_load_strategy = normalize_comments_load_strategy(
         comments_load_strategy_for_mode(config.get("comments_load_strategy"), public_mode=public_comments_mode)
     )
+    verify_public_pagination = (
+        public_comments_mode
+        and mode == "single_post"
+        and len(target_source_ids) == 1
+        and max_comments_per_post > 0
+        and comments_load_strategy == "public_relay"
+    )
     single_session_load_all = comments_load_strategy == "single_session_load_all"
     default_comments_session_scope = (
         "public_relay"
@@ -3431,7 +3441,7 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
         or str(job.get("status") or "").strip().lower() == "retrying"
         or attempt_count > 1
     )
-    if skip_complete_retry_targets and target_source_ids:
+    if skip_complete_retry_targets and target_source_ids and not verify_public_pagination:
         try:
             incomplete_targets = repo._instagram_filter_incomplete_comment_targets(account_handle, target_source_ids)
             incomplete_target_set = set(incomplete_targets)
@@ -3793,16 +3803,18 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
                 shortcode: incomplete_fetch_reasons.get(shortcode) or auth_failed_fetch_reasons.get(shortcode)
                 for shortcode in retryable_incomplete_targets
             }
-            (
-                retryable_incomplete_targets,
-                retry_fetch_reasons,
-                final_skipped_complete_targets,
-            ) = _filter_retryable_incomplete_targets_against_current_db(
-                account_handle=account_handle,
-                retryable_incomplete_targets=retryable_incomplete_targets,
-                retry_fetch_reasons=retry_fetch_reasons,
-                repo=repo,
-            )
+            final_skipped_complete_targets = []
+            if not verify_public_pagination:
+                (
+                    retryable_incomplete_targets,
+                    retry_fetch_reasons,
+                    final_skipped_complete_targets,
+                ) = _filter_retryable_incomplete_targets_against_current_db(
+                    account_handle=account_handle,
+                    retryable_incomplete_targets=retryable_incomplete_targets,
+                    retry_fetch_reasons=retry_fetch_reasons,
+                    repo=repo,
+                )
             if final_skipped_complete_targets:
                 skipped_complete_target_source_ids.extend(final_skipped_complete_targets)
             if not retryable_incomplete_targets:
@@ -4421,13 +4433,11 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
                     # treating it as a legitimate unknown-count. Added only on the
                     # degraded path so the common-path fetch contract is unchanged.
                     fetch_kwargs["expected_count_unknown"] = True
-                if (
-                    public_comments_mode
-                    and mode == "single_post"
-                    and len(target_source_ids) == 1
-                    and attempt_count <= 1
-                ):
-                    fetch_kwargs["use_embedded_reply_proof"] = True
+                if public_comments_mode and mode == "single_post" and len(target_source_ids) == 1:
+                    if attempt_count <= 1:
+                        fetch_kwargs["use_embedded_reply_proof"] = True
+                if verify_public_pagination:
+                    fetch_kwargs["verify_public_pagination"] = True
                 target_metadata = target_metadata_by_shortcode.get(shortcode)
                 if target_metadata:
                     fetch_kwargs["target_metadata"] = dict(target_metadata)
@@ -5186,6 +5196,7 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
                 )
                 public_comments_metadata = _fetch_result_public_comments_metadata(result)
                 public_comments_classification = str(public_comments_metadata.get("classification") or "").strip()
+                verifies_public_pagination = "pagination_verified" in public_comments_metadata
                 completion_reason = (
                     public_comments_classification
                     if public_comments_classification
@@ -5223,35 +5234,51 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
                         comments=result.comments,
                         run_id=run_id or None,
                         job_id=job_id,
-                        is_complete=is_complete,
+                        is_complete=is_complete
+                        and (
+                            not verifies_public_pagination
+                            or _extract_reported_comment_count(result) == observed_comment_count
+                        ),
                         source_scope=source_scope,
                         enable_media_followups=_config_truthy(config.get("comments_enable_media_followups")),
                         conn=persist_conn,
                     )
                     save_finished_at = time.monotonic()
-                    stored_coverage_complete = _persisted_comment_coverage_is_complete(
-                        result=result,
-                        stored_total_comments=persisted.stored_total_comments,
-                        stored_reply_gap_total=persisted.stored_reply_gap_total,
-                        max_comments_per_post=max_comments_per_post,
+                    stored_coverage_complete = (
+                        not verifies_public_pagination
+                        and _persisted_comment_coverage_is_complete(
+                            result=result,
+                            stored_total_comments=persisted.stored_total_comments,
+                            stored_reply_gap_total=persisted.stored_reply_gap_total,
+                            max_comments_per_post=max_comments_per_post,
+                        )
                     )
-                    stored_coverage_reconciled_gap = _persisted_comment_coverage_gap_is_reconcilable(
-                        result=result,
-                        stored_total_comments=persisted.stored_total_comments,
-                        stored_reply_gap_total=persisted.stored_reply_gap_total,
-                        max_comments_per_post=max_comments_per_post,
+                    stored_coverage_reconciled_gap = (
+                        not verifies_public_pagination
+                        and _persisted_comment_coverage_gap_is_reconcilable(
+                            result=result,
+                            stored_total_comments=persisted.stored_total_comments,
+                            stored_reply_gap_total=persisted.stored_reply_gap_total,
+                            max_comments_per_post=max_comments_per_post,
+                        )
                     )
-                    stored_coverage_terminal_gap = _terminal_pagination_coverage_gap_is_reconcilable(
-                        result=result,
-                        stored_total_comments=persisted.stored_total_comments,
-                        stored_reply_gap_total=persisted.stored_reply_gap_total,
-                        max_comments_per_post=max_comments_per_post,
+                    stored_coverage_terminal_gap = (
+                        not verifies_public_pagination
+                        and _terminal_pagination_coverage_gap_is_reconcilable(
+                            result=result,
+                            stored_total_comments=persisted.stored_total_comments,
+                            stored_reply_gap_total=persisted.stored_reply_gap_total,
+                            max_comments_per_post=max_comments_per_post,
+                        )
                     )
-                    stored_coverage_auth_blocked_gap = _reply_only_auth_blocked_coverage_gap_is_reconcilable(
-                        result=result,
-                        stored_total_comments=persisted.stored_total_comments,
-                        max_comments_per_post=max_comments_per_post,
-                        reply_only=bool(fetch_kwargs.get("reply_only")),
+                    stored_coverage_auth_blocked_gap = (
+                        not verifies_public_pagination
+                        and _reply_only_auth_blocked_coverage_gap_is_reconcilable(
+                            result=result,
+                            stored_total_comments=persisted.stored_total_comments,
+                            max_comments_per_post=max_comments_per_post,
+                            reply_only=bool(fetch_kwargs.get("reply_only")),
+                        )
                     )
                     if (
                         stored_coverage_reconciled_gap
