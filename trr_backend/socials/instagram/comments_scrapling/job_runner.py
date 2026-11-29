@@ -199,6 +199,12 @@ def _dispatch_due_social_jobs(*, run_id: str, limit: int) -> dict[str, Any]:
     return impl(run_id=run_id, limit=limit)
 
 
+def _comments_run_has_due_jobs(run_id: str) -> bool:
+    from trr_backend.socials.control_plane.dispatch_runtime import comments_run_has_due_jobs
+
+    return comments_run_has_due_jobs(run_id)
+
+
 def _ramp_public_comments_worker_cap(*, run_id: str) -> dict[str, Any]:
     """Recompute the run's public-blocked ratio and ramp its active worker cap.
 
@@ -5660,14 +5666,12 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
         # cap (12 -> 15 -> 20 while blocked ratio stays low; back to 6 on spikes).
         # The ramp helper also refills queued jobs to the new cap, so it runs
         # before the generic auto-refill below. Best-effort and public-mode only.
-        from trr_backend.socials.control_plane.dispatch_runtime import comments_run_has_due_jobs
-
         drained_single_post = (
             finish_accepted
             and public_comments_mode
             and mode == "single_post"
             and bool(run_id)
-            and not comments_run_has_due_jobs(run_id)
+            and not _comments_run_has_due_jobs(run_id)
         )
         if drained_single_post:
             logger.info("instagram_comments_refill_skipped job_id=%s run_id=%s reason=no_due_jobs", job_id, run_id)
