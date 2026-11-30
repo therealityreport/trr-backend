@@ -15,6 +15,7 @@ from trr_backend.socials.instagram.post_normalizer import (
     _PLAY_COUNT_ALIASES,
     _REPOST_COUNT_ALIASES,
     _SHARE_COUNT_ALIASES,
+    _VIEW_COUNT_ALIASES,
     InstagramPost,
     child_media_nodes,
 )
@@ -22,7 +23,7 @@ from trr_backend.socials.instagram.post_normalizer import (
 _METRICS = {
     "likes": ("like_count", "likesCount", "edge_liked_by", "edge_media_preview_like", "likes_count"),
     "comments_count": ("comment_count", "commentsCount", "edge_media_to_comment", "edge_media_to_parent_comment"),
-    "views": ("video_view_count", "videoViewCount", "view_count", "viewCount", "video_views_observed"),
+    "views": (*_VIEW_COUNT_ALIASES, "clips_metadata.view_count", "video_views_observed"),
     "video_play_count": _PLAY_COUNT_ALIASES,
     "ig_play_count": ("ig_play_count", "igPlayCount"),
     "media_repost_count": _REPOST_COUNT_ALIASES,

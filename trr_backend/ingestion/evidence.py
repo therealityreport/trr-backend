@@ -449,6 +449,9 @@ def sanitize_payload(
     result = project(payload)
     provenance = project_graphql_provenance(payload)
     if provenance is not None:
+        # The proof replaces the raw envelope error. Replaying a retained error
+        # alongside that proof would project it a second time.
+        result.pop("error", None)
         result[PROVENANCE_KEY] = provenance
     from trr_backend.ingestion.public_reply_failure_diagnostics import DIAGNOSTICS_KEY, project_payload_diagnostics
 

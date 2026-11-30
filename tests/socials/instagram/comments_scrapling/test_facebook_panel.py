@@ -1,6 +1,8 @@
 import asyncio
 import json
 
+import pytest
+
 from trr_backend.socials.instagram.comments_scrapling.facebook_panel import (
     inspect_panel_page,
     native_count,
@@ -36,6 +38,7 @@ def test_panel_requires_icon_exact_text_identity_and_no_gate():
     assert panel_count(notice("1").replace("reel", "post").replace("comments", "comment"), "abc", url, False) == 1
 
 
+@pytest.mark.browser
 def test_inspect_panel_with_real_browser_and_intercepted_post():
     from playwright.async_api import async_playwright
 

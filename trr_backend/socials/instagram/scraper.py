@@ -92,7 +92,12 @@ from trr_backend.socials.instagram.identity_pool import (
 from trr_backend.socials.instagram.permalink_metadata import (
     _shortcode_to_media_id as permalink_shortcode_to_media_id,
 )
-from trr_backend.socials.instagram.post_normalizer import _extract_repost_count
+from trr_backend.socials.instagram.post_normalizer import (
+    _PLAY_COUNT_ALIASES,
+    _VIEW_COUNT_ALIASES,
+    _extract_count_aliases,
+    _extract_repost_count,
+)
 from trr_backend.socials.instagram.rate_controller import InstagramRateController
 from trr_backend.socials.instagram.request_client import InstagramRequestClient, InstagramRequestFailure
 from trr_backend.socials.instagram.resume_state import InstagramResumeState
@@ -475,7 +480,7 @@ class InstagramScraper:
     DATE_START_CONSECUTIVE_BEFORE_LIMIT = 3
     DEFAULT_METRICS_MAX_PAGES = 0
     DEFAULT_METRICS_TIMEOUT_SECONDS = 420
-    _VIEW_COUNT_FIELD_PRIORITY = ("video_view_count", "videoViewCount", "view_count", "viewCount")
+    _VIEW_COUNT_FIELD_PRIORITY = _VIEW_COUNT_ALIASES
     _VIEW_COUNT_TEXT_FIELDS = ("overlayText", "overlay_text")
 
     def __init__(
@@ -2288,6 +2293,15 @@ class InstagramScraper:
             if parsed_text is not None:
                 return parsed_text, f"node.{text_key}:text_metric", raw_candidates[:10]
 
+        clips = node.get("clips_metadata")
+        if isinstance(clips, dict) and "view_count" in clips:
+            source = "node.clips_metadata.view_count"
+            raw_value = clips["view_count"]
+            parsed = self._parse_compact_count(raw_value)
+            _record(source, raw_value, parsed)
+            if parsed is not None:
+                return parsed, source, raw_candidates[:10]
+
         return None, None, raw_candidates[:10]
 
     @staticmethod
@@ -2779,8 +2793,15 @@ class InstagramScraper:
         result["product_type"] = str(node.get("productType") or node.get("product_type") or "").strip() or None
 
         # video_play_count (distinct from video_view_count)
-        vpc = node.get("videoPlayCount") or node.get("video_play_count")
-        result["video_play_count"] = self._coerce_int(vpc, 0) if vpc is not None else None
+        play_count = _extract_count_aliases(node, _PLAY_COUNT_ALIASES)
+        if play_count is None:
+            for key in _PLAY_COUNT_ALIASES:
+                value = node.get(key)
+                if isinstance(value, str):
+                    play_count = self._parse_compact_count(value)
+                    if play_count is not None:
+                        break
+        result["video_play_count"] = play_count
 
         # alt text
         result["alt_text"] = (

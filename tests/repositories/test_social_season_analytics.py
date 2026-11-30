@@ -22233,7 +22233,7 @@ def test_upsert_shared_catalog_instagram_post_uses_source_id_conflict_key(monkey
     assert captured["payload"]["source_account"] == "bravotv"
     assert captured["payload"]["hashtags"] == ["RHOSLC"]
     assert captured["payload"]["mentions"] == ["@bravotv"]
-    assert captured["payload"]["shares"] == 6
+    assert "shares" not in captured["payload"]
 
 
 def test_classify_shared_catalog_rows_assigns_known_hashtag(monkeypatch: pytest.MonkeyPatch) -> None:

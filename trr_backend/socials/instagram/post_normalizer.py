@@ -35,6 +35,7 @@ _REPOST_COUNT_ALIASES = (
 )
 _SHARE_COUNT_ALIASES = ("reshare_count", "reshareCount", "share_count", "shareCount", "sharesCount")
 _PLAY_COUNT_ALIASES = ("play_count", "video_play_count", "videoPlayCount")
+_VIEW_COUNT_ALIASES = ("video_view_count", "videoViewCount", "view_count", "viewCount")
 
 
 @dataclass(slots=True)
@@ -226,6 +227,10 @@ def normalize_instagram_post(payload: dict[str, Any], *, account_handle: str | N
     shortcode = _extract_shortcode(node)
     permalink = _extract_permalink(node, shortcode)
     flags = _extract_flags(node)
+    video_view_count = _extract_count_aliases(node, _VIEW_COUNT_ALIASES)
+    clips = node.get("clips_metadata")
+    if video_view_count is None and isinstance(clips, dict):
+        video_view_count = _coerce_non_negative_int_or_none(clips.get("view_count"))
 
     return InstagramPost(
         shortcode=shortcode,
@@ -251,9 +256,7 @@ def normalize_instagram_post(payload: dict[str, Any], *, account_handle: str | N
         audio_url=_string_or_none(_first_value(node, "audioUrl", "audio_url")),
         video_duration=_coerce_float(_first_value(node, "videoDuration", "video_duration", "duration")),
         video_play_count=_extract_count_aliases(node, _PLAY_COUNT_ALIASES),
-        video_view_count=_extract_count_aliases(
-            node, ("videoViewCount", "video_view_count", "view_count", "viewCount")
-        ),
+        video_view_count=video_view_count,
         ig_play_count=_extract_count_aliases(node, ("ig_play_count", "igPlayCount")),
         share_count=_extract_share_count(node),
         media_repost_count=_extract_repost_count(node),
