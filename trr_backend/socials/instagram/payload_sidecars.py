@@ -149,7 +149,9 @@ def fetch_catalog_preservation_rows(
         return {str(row["source_id"]): dict(row) for row in (cur.fetchall() or [])}
 
 
-def post_sidecar_payload(*, legacy_row: Mapping[str, Any], payload: Mapping[str, Any]) -> dict[str, Any] | None:
+def post_sidecar_payload(
+    *, legacy_row: Mapping[str, Any], payload: Mapping[str, Any], native_source: Mapping[str, Any] | None = None
+) -> dict[str, Any] | None:
     post_id = _uuid_text(legacy_row.get("id"))
     if not post_id:
         return None
@@ -159,13 +161,23 @@ def post_sidecar_payload(*, legacy_row: Mapping[str, Any], payload: Mapping[str,
         or legacy_row.get("metadata_scraped_at")
         or legacy_row.get("scraped_at")
     )
-    return {
+    sidecar = {
         "post_id": post_id,
         "raw_data": payload.get("raw_data"),
         "asset_manifest": payload.get("asset_manifest") or {},
         "child_posts_data": payload.get("child_posts_data") or [],
         "payload_updated_at": seed_timestamp,
     }
+
+    if native_source and seed_timestamp:
+        from trr_backend.ingestion.evidence import sanitize_payload
+        from trr_backend.socials.instagram.post_details import build_post_details
+        from trr_backend.socials.instagram.post_normalizer import normalize_instagram_post
+
+        post = normalize_instagram_post(sanitize_payload(dict(native_source), collect_post_fields=True))
+        if post.shortcode == payload.get("shortcode"):
+            sidecar["post_details"] = build_post_details(post, observed_at=seed_timestamp)
+    return sidecar
 
 
 def catalog_sidecar_payload(*, legacy_row: Mapping[str, Any], payload: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -200,7 +212,7 @@ def upsert_post_payloads(payloads: Sequence[Mapping[str, Any]], *, conn: Any) ->
         )
         for row in rows
     ]
-    return pg.execute_values_returning(
+    stored = pg.execute_values_returning(
         """
         insert into social.instagram_post_payloads (
           post_id, raw_data, asset_manifest, child_posts_data, payload_updated_at
@@ -226,6 +238,26 @@ def upsert_post_payloads(payloads: Sequence[Mapping[str, Any]], *, conn: Any) ->
         values,
         conn=conn,
     )
+
+    for row in rows:
+        details = row.get("post_details")
+        if not details:
+            continue
+        from trr_backend.socials.instagram.post_details import merge_post_details
+
+        with pg.db_cursor(conn=conn, label="instagram_post_details") as cur:
+            cur.execute(
+                "select post_details from social.instagram_post_payloads where post_id=%s for update", (row["post_id"],)
+            )
+            existing = cur.fetchone()
+            if existing is None:
+                raise RuntimeError("Instagram post payload is missing after upsert")
+            previous = existing["post_details"] or {}
+            cur.execute(
+                "update social.instagram_post_payloads set post_details=%s where post_id=%s",
+                (_json(merge_post_details(previous, details)), row["post_id"]),
+            )
+    return stored
 
 
 def upsert_catalog_payloads(payloads: Sequence[Mapping[str, Any]], *, conn: Any) -> list[dict[str, Any]]:

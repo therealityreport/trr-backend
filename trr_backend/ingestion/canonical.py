@@ -16,6 +16,18 @@ from typing import Any
 from psycopg2 import sql
 from psycopg2.extras import Json, RealDictCursor
 
+from trr_backend.socials.instagram.comment_counts import count
+from trr_backend.socials.instagram.comment_metric_observations import (
+    comment_count_conflict_values,
+    with_explicit_comment_counts,
+)
+from trr_backend.socials.instagram.post_details import (
+    build_post_details,
+    merge_post_details,
+    metric_hidden,
+    metric_observations,
+    public_post_source,
+)
 from trr_backend.socials.instagram.post_normalizer import (
     InstagramComment,
     InstagramPost,
@@ -45,7 +57,7 @@ comments_disabled commenting_disabled_for_viewer media_repost_count is_paid_part
 can_viewer_reshare has_audio audio_url music_info video_duration asset_manifest
 hosted_thumbnail_url hosted_media_urls media_mirror_status media_mirror_error media_mirror_attempt_count
 media_mirror_last_attempt_at media_mirror_last_job_id hosted_owner_profile_pic_url hosted_tagged_profile_pics
-profile_pic_mirror_status profile_pic_mirror_error fb_comment_count fb_like_count is_shared_to_fb
+profile_pic_mirror_status profile_pic_mirror_error is_shared_to_fb
 crosspost_metadata social_context facebook_post_id facebook_post_url facebook_crosspost_observed_at
 facebook_crosspost_source
 """.split()
@@ -115,7 +127,7 @@ def _number(value: Any) -> int | None:
     if value is None or isinstance(value, bool):
         return None
     try:
-        return max(0, int(str(value).replace(",", "")))
+        return count(str(value).replace(",", ""))
     except (ValueError, TypeError):
         return None
 
@@ -166,12 +178,22 @@ def _upsert(
     updates = [key for key in columns if key not in {*conflict, "id", "first_seen_at", "created_at"}]
     if repair_created_at:
         updates.append("created_at")
+    comment_updates = comment_count_conflict_values() if table == "instagram_comments" and "raw_data" in payload else {}
+    update_values = [
+        sql.SQL("{}={}").format(
+            sql.Identifier(key),
+            sql.SQL(comment_updates[key])
+            if key in comment_updates
+            else sql.SQL("excluded.{}").format(sql.Identifier(key)),
+        )
+        for key in updates
+    ]
     query = sql.SQL("insert into social.{} ({}) values ({}) on conflict ({}) do update set {} returning *").format(
         sql.Identifier(table),
         sql.SQL(",").join(map(sql.Identifier, columns)),
         sql.SQL(",").join(sql.Placeholder() for _ in columns),
         sql.SQL(",").join(map(sql.Identifier, conflict)),
-        sql.SQL(",").join(sql.SQL("{}=excluded.{}").format(sql.Identifier(k), sql.Identifier(k)) for k in updates),
+        sql.SQL(",").join(update_values),
     )
     with conn.cursor(cursor_factory=RealDictCursor) as cur:
         cur.execute(query, [_adapt(payload[k]) for k in columns])
@@ -210,6 +232,7 @@ def _sidecar(
     }
     if assets:
         values["asset_manifest"] = payload.get("asset_manifest") or {}
+        values["post_details"] = payload["post_details"]
     _upsert(conn, table, values, [key])
 
 
@@ -348,7 +371,7 @@ def _post_payload(
         "caption_is_edited": normalized.caption.is_edited,
         "caption_has_translation": normalized.caption.has_translation,
         "child_posts_data": node.get("child_posts_data") or _child_payloads(normalized, node),
-        "raw_data": dict(source),
+        "raw_data": public_post_source(source),
     }
     # Serializer DTO aliases absent from the independent normalizer.
     if isinstance(node.get("collaborators"), list) and all(isinstance(v, str) for v in node["collaborators"]):
@@ -378,7 +401,7 @@ def _post_payload(
         if flag in normalized.flags:
             payload[column] = normalized.flags[flag]
     for key in _POST_FIELDS:
-        if _present(node.get(key)):
+        if key != "commenting_disabled_for_viewer" and _present(node.get(key)):
             payload[key] = _time(node[key]) if key in _POST_TIMESTAMP_FIELDS else node[key]
     for key, aliases in {
         "source_input_url": ("input_url", "inputUrl"),
@@ -392,7 +415,10 @@ def _post_payload(
             "edge_media_to_parent_comment",
             "comments",
         ),
-        "views": ("video_views_observed", "video_view_count", "videoViewCount", "view_count", "play_count"),
+        "views": ("video_views_observed", "video_view_count", "videoViewCount", "view_count", "viewCount"),
+        "original_width": ("originalWidth", "original_width"),
+        "original_height": ("originalHeight", "original_height"),
+        "product_type": ("productType", "product_type"),
     }.items():
         value = _first(node, *aliases)
         if key in {"likes", "comments_count", "views"}:
@@ -421,22 +447,9 @@ def _post_payload(
     if "video_views_observed" in node and node["video_views_observed"] is None:
         payload.pop("views", None)
 
-    def hidden(*keys: str) -> bool:
-        return any(str(node.get(k) or "").lower() in {"true", "1", "yes", "on", "y", "t"} for k in keys)
-
-    if hidden("like_and_view_counts_disabled", "hide_like_and_view_counts", "like_count_hidden", "likes_hidden"):
-        payload.pop("likes", None)
-    if hidden(
-        "like_and_view_counts_disabled",
-        "hide_like_and_view_counts",
-        "like_count_hidden",
-        "likes_hidden",
-        "view_count_hidden",
-        "views_hidden",
-    ):
-        payload.pop("views", None)
-    if hidden("comment_count_hidden", "comments_count_hidden"):
-        payload.pop("comments_count", None)
+    for column in ("likes", "views", "comments_count", "video_play_count", "ig_play_count", "share_count"):
+        if metric_hidden(node, column):
+            payload.pop(column, None)
     view_metrics: dict[str, Any] = {"observed_at": observed_at.isoformat()}
     if node.get("video_views_source"):
         view_metrics["source"] = node["video_views_source"]
@@ -451,11 +464,13 @@ def _post_payload(
         ]
     if len(view_metrics) > 1:
         payload["raw_data"]["view_metrics"] = view_metrics
+    metrics = metric_observations(node, observed_at=observed_at)
+    for column in ("fb_comment_count", "fb_like_count", "fb_play_count"):
+        if column in metrics:
+            payload[column] = metrics[column]["value"]
     crosspost = node.get("facebook_crosspost")
     if isinstance(crosspost, Mapping):
         for key, column in {
-            "comments_count": "fb_comment_count",
-            "likes_count": "fb_like_count",
             "metadata": "crosspost_metadata",
             "post_id": "facebook_post_id",
             "post_url": "facebook_post_url",
@@ -517,6 +532,9 @@ def write_post(
         raise CanonicalWriteError("Unsupported assignment fields")
     observed_at = _guard(conn, "post:" + shortcode, observed_at)
     old = _row(conn, "instagram_posts", {"shortcode": shortcode})
+    if old.get("media_id") and normalized.source_id:
+        if str(old["media_id"]).split("_")[0] != str(normalized.source_id).split("_")[0]:
+            raise CanonicalWriteError("Native post identity conflicts with the stored shortcode")
     catalog = _row(conn, "instagram_account_catalog_posts", {"source_id": shortcode})
     canonical = _row(conn, "social_posts", {"platform": "instagram", "source_id": shortcode})
     post_sidecar = _row(conn, "instagram_post_payloads", {"post_id": old["id"]}) if old else {}
@@ -544,7 +562,10 @@ def write_post(
     payload = {
         key: merged[key] for key in set(incoming) | {"raw_data", "child_posts_data", "asset_manifest"} if key in merged
     }
-    if "views" in payload:
+    native_view = any(
+        key in normalized.raw_data for key in ("view_count", "viewCount", "video_view_count", "videoViewCount")
+    )
+    if "views" in payload and not native_view:
         payload["views"] = max(
             _number(old.get("views")) or 0,
             _number(catalog.get("views")) or 0,
@@ -553,6 +574,9 @@ def write_post(
         )
         merged["views"] = payload["views"]
     post = _upsert(conn, "instagram_posts", payload, ["shortcode"])
+    merged["post_details"] = merge_post_details(
+        post_sidecar.get("post_details") or {}, build_post_details(normalized, observed_at=observed_at)
+    )
     _sidecar(conn, "instagram_post_payloads", "post_id", post["id"], merged, observed_at, assets=True)
     catalog_payload = {
         k: merged[k]
@@ -592,8 +616,8 @@ def write_post(
         updated_at=observed_at,
         first_seen_at=observed_at,
     )
-    if _present(merged.get("media_repost_count")):
-        catalog_payload["shares"] = merged["media_repost_count"]
+    if normalized.share_count is not None:
+        catalog_payload["shares"] = normalized.share_count
     if _present(merged.get("is_paid_partnership")):
         catalog_payload["paid_partnership"] = merged["is_paid_partnership"]
     for key in ("raw_data", "child_posts_data"):
@@ -632,12 +656,18 @@ def write_post(
     for dest, sources in {
         "like_count": ("likes",),
         "comment_count": ("comments_count",),
-        "share_count": ("media_repost_count", "shares"),
         "view_count": ("views",),
     }.items():
         canonical_payload[dest] = max(
             [_number(canonical.get(dest)) or 0] + [_number(post.get(k)) or 0 for k in sources]
         )
+    if native_view and "views" in incoming:
+        canonical_payload["view_count"] = incoming["views"]
+    for metric, column in (("likes", "like_count"), ("comments_count", "comment_count")):
+        if metric in merged["post_details"].get("metrics", {}) and metric in incoming:
+            canonical_payload[column] = incoming[metric]
+    if normalized.share_count is not None:
+        canonical_payload["share_count"] = normalized.share_count
     canonical = _upsert(
         conn,
         "social_posts",
@@ -676,7 +706,7 @@ def write_post(
                     canonical_payload["canonical_url"],
                     run_id,
                     observed_at,
-                    _adapt(dict(source_payload)),
+                    _adapt(public_post_source(source_payload)),
                     _adapt(canonical_payload),
                 ),
             )
@@ -932,15 +962,20 @@ def _comment_payload(
     metadata_writes_enabled: bool,
 ) -> dict[str, Any]:
     author = comment.author
+    likes = count(_first(source, "comment_like_count", "likesCount", "like_count", "likes"))
+    if likes is None and isinstance(liked_edge := source.get("edge_liked_by"), Mapping):
+        likes = count(liked_edge.get("count"))
+    replies = count(
+        _first(source, "child_comment_count", "childCommentCount", "repliesCount", "reply_count", "replies_count")
+    )
     payload = {
         "post_id": post_id,
         "comment_id": comment.comment_id,
         "username": author.username or "",
         "user_id": author.user_id,
         "text": comment.text,
-        "likes": max(0, comment.likes_count),
-        "reply_count": _number(_first(source, "child_comment_count", "repliesCount", "reply_count", "replies_count"))
-        or 0,
+        "likes": likes,
+        "reply_count": replies,
         "is_reply": bool(parent_id),
         "parent_comment_external_id": parent_id,
         "reply_depth": depth,
@@ -950,7 +985,7 @@ def _comment_payload(
         "last_seen_run_id": run_id,
         "first_seen_at": observed_at,
         "source_account": account,
-        "raw_data": dict(source),
+        "raw_data": with_explicit_comment_counts(source, likes=likes, reply_count=replies),
         "source_snapshot_type": comment.source_snapshot_type,
         "author_full_name": author.full_name,
         "author_profile_pic_url": author.profile_pic_url,
@@ -997,6 +1032,8 @@ def _comment_payload(
             value = _first(source, column, alias)
             if value is not None:
                 payload[column] = value
+        if replies is not None:
+            payload["child_comment_count"] = replies
         phase = _first(source, "phase", "api_phase", "comment_phase", "source_phase")
         payload["phase"] = (
             phase
@@ -1097,7 +1134,13 @@ def write_comments(
     # reject an older page that does not observe or rewrite those parent rows.
     baseline = {key: locked.get(key, {}) for key in records}
     parent_ids = {key: locked[key]["id"] for key in external_parents if key in locked}
-    _reject_older(observed_at, *baseline.values())
+    for kept in baseline.values():
+        raw = kept.get("raw_data")
+        raw_type = raw.get("source_snapshot_type") if isinstance(raw, Mapping) else None
+        source_type = kept.get("source_snapshot_type") or raw_type
+        # A listing sample did not establish a full comment observation timestamp.
+        if source_type != "listing_inline_sample":
+            _reject_older(observed_at, kept)
     identities: dict[str, str] = {}
     media: list[dict[str, Any]] = []
     pending = dict(records)

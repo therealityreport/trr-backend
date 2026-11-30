@@ -24,32 +24,29 @@ def validate_detail(parsed: ParsedSource) -> dict[str, Any]:
         raise InvalidSourceError("Detail evidence is not a post")
     node = post.raw_data
 
-    def metric(*keys: str) -> bool:
-        for key in keys:
-            value = node.get(key)
-            if isinstance(value, dict):
-                value = value.get("count")
-            if type(value) is int and value >= 0:
-                return True
-        return False
+    from trr_backend.socials.instagram.post_details import metric_observations
 
+    if parsed.stage != Stage.DETAILS or post.shortcode != parsed.target_key or not post.source_id:
+        raise InvalidSourceError("Detail response lacks matching permalink identity")
     caption_present = any(key in node for key in ("caption", "edge_media_to_caption"))
-    likes_present = metric("like_count", "edge_media_preview_like", "edge_liked_by")
-    comments_present = metric("comment_count", "edge_media_to_comment", "edge_media_to_parent_comment")
+    metrics = metric_observations(node, observed_at=parsed.observed_at)
     child_count = node.get("carousel_media_count")
     if child_count is None:
         child_count = len(post.child_posts) or 1
     media_complete = type(child_count) is int and child_count > 0 and len(post.media_urls) >= child_count
-    if not all((caption_present, likes_present, comments_present, media_complete)):
+    if not media_complete:
         raise InvalidSourceError("Detail response lacks required source coverage")
     return {
         "version": 1,
-        "coverage_version": 2,
+        "coverage_version": 3,
+        "surface": "permalink",
+        "shortcode": parsed.target_key,
+        "media_id": str(post.source_id).split("_")[0],
         "source": "instagram_response",
         "observed_at": utc_timestamp(parsed.observed_at),
         "caption_present": caption_present,
-        "likes_present": likes_present,
-        "comments_present": comments_present,
+        "likes_present": "likes" in metrics,
+        "comments_present": "comments_count" in metrics,
         "media_complete": media_complete,
         "media_count": child_count,
     }

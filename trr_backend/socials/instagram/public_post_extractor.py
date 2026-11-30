@@ -84,6 +84,7 @@ class PublicInstagramPost:
     thumbnail_url: str | None
     children: list[dict[str, Any]] = field(default_factory=list)
     raw_media: dict[str, Any] = field(default_factory=dict, repr=False)
+    video_play_count: int | None = None
 
     def to_raw_media(self) -> dict[str, Any]:
         payload = dict(self.raw_media)
@@ -91,9 +92,9 @@ class PublicInstagramPost:
             {
                 "shortcode": self.shortcode,
                 "code": self.shortcode,
-                "user": dict(self.owner or {}),
-                "owner": dict(self.owner or {}),
-                "caption": {"text": self.caption} if self.caption else None,
+                "user": payload.get("user") or dict(self.owner or {}),
+                "owner": payload.get("owner") or dict(self.owner or {}),
+                "caption": payload.get("caption") or ({"text": self.caption} if self.caption else None),
                 "taken_at": self.taken_at,
                 "like_count": self.like_count,
                 "comment_count": self.comment_count,
@@ -288,9 +289,12 @@ def _post_from_media(media: dict[str, Any], *, shortcode: str) -> PublicInstagra
         owner=owner,
         caption=caption,
         taken_at=_timestamp(media),
-        like_count=_count(media, "edge_media_preview_like", "like_count", "likeCount", "likes"),
-        comment_count=_count(media, "edge_media_to_comment", "comment_count", "commentCount", "comments"),
-        view_count=_count(media, "view_count", "play_count", "video_view_count", "video_play_count", "videoPlayCount"),
+        like_count=_count(media, "edge_media_preview_like", "like_count", "likesCount", "likeCount", "likes"),
+        comment_count=_count(
+            media, "edge_media_to_comment", "comment_count", "commentsCount", "commentCount", "comments"
+        ),
+        video_play_count=_count(media, "play_count", "video_play_count", "videoPlayCount"),
+        view_count=_count(media, "view_count", "viewCount", "video_view_count", "videoViewCount"),
         media_type=_media_type(media),
         product_type=_string_or_none(media.get("product_type") or media.get("productType")),
         profile_tags=_normalize_unique([item.get("username") for item in tagged_detail]),
@@ -604,12 +608,11 @@ def _timestamp(media: dict[str, Any]) -> int | None:
 def _count(media: dict[str, Any], *keys: str) -> int | None:
     for key in keys:
         value = media.get(key)
-        if isinstance(value, dict):
-            parsed = _int_or_none(value.get("count"))
-        else:
-            parsed = _int_or_none(value)
+        from trr_backend.socials.instagram.comment_counts import count
+
+        parsed = count(value.get("count") if isinstance(value, dict) else value)
         if parsed is not None:
-            return max(0, parsed)
+            return parsed
     return None
 
 

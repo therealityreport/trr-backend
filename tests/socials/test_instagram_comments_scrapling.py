@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import inspect
 from contextlib import nullcontext
@@ -576,6 +577,19 @@ def test_instagram_public_first_comments_job_skips_auth_resolver_and_proxy_selec
 def test_comments_scrapling_browser_calls_use_the_shared_locale_constant() -> None:
     from trr_backend.socials.instagram.comments_scrapling.fetcher import InstagramCommentsScraplingFetcher
 
-    source = inspect.getsource(InstagramCommentsScraplingFetcher)
-
-    assert source.count("locale=SCRAPLING_BROWSER_LOCALE") == 6
+    tree = ast.parse(inspect.getsource(InstagramCommentsScraplingFetcher))
+    browser_calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in {"async_fetch", "new_context"}
+    ]
+    assert browser_calls
+    for call in browser_calls:
+        assert any(
+            keyword.arg == "locale"
+            and isinstance(keyword.value, ast.Name)
+            and keyword.value.id == "SCRAPLING_BROWSER_LOCALE"
+            for keyword in call.keywords
+        ), f"Browser call at line {call.lineno} lacks the shared locale"

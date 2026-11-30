@@ -58,6 +58,8 @@ from trr_backend.socials._scrapling_http_utils import (
 from trr_backend.socials._scrapling_http_utils import (
     transport_failure_reason as _transport_failure_reason,
 )
+from trr_backend.socials.instagram.comment_counts import count as source_count
+from trr_backend.socials.instagram.comment_counts import observations_from_raw
 from trr_backend.socials.instagram.comments_scrapling.async_http_client import (
     TRANSPORT_EXC_TYPES,
     build_comments_async_client,
@@ -73,6 +75,12 @@ from trr_backend.socials.instagram.comments_scrapling.counts import (
     parentless_reply_ids,
     reply_count_observed,
     reported_reply_count,
+)
+from trr_backend.socials.instagram.comments_scrapling.post_metrics import (
+    PostMetricObservation,
+    PublicPostDocument,
+    read_public_post_document,
+    read_reels_grid_plays,
 )
 from trr_backend.socials.instagram.comments_scrapling.proxy import CommentsProxyConfig
 from trr_backend.socials.instagram.comments_scrapling.proxy_budget import (
@@ -635,10 +643,10 @@ def _extract_rendered_comment_created_at(after_permalink_html: str) -> int:
     return max(0, int(parsed.timestamp()))
 
 
-def _extract_rendered_comment_like_count(after_permalink_html: str) -> int:
+def _extract_rendered_comment_like_count(after_permalink_html: str) -> int | None:
     match = _LIKE_COUNT_RE.search(_clean_html_text(after_permalink_html[:2500]))
     if not match:
-        return 0
+        return None
     return int(match.group(1).replace(",", "") or 0)
 
 
@@ -721,7 +729,7 @@ def _extract_rendered_permalink_comments(
                 likes=_extract_rendered_comment_like_count(after_permalink),
                 is_reply=False,
                 parent_comment_id=None,
-                reply_count=0,
+                reply_count=None,
                 post_shortcode=normalized_shortcode,
                 post_url=post_url,
                 media_urls=media_urls,
@@ -751,16 +759,16 @@ def _rendered_dom_synthetic_comment_id(
     return f"rendered_{digest[:24]}"
 
 
-def _parse_rendered_dom_comment_text(row_text: str, *, username: str) -> tuple[str, int]:
+def _parse_rendered_dom_comment_text(row_text: str, *, username: str) -> tuple[str, int | None]:
     text = _clean_html_text(row_text)
     normalized_username = str(username or "").strip()
     if normalized_username and text.lower().startswith(normalized_username.lower()):
         text = text[len(normalized_username) :].strip()
     if not _RENDERED_DOM_TIME_PREFIX_RE.match(text):
-        return "", 0
+        return "", None
     text = _RENDERED_DOM_TIME_PREFIX_RE.sub("", text, count=1).strip()
     text = _RENDERED_DOM_VIEW_REPLIES_SUFFIX_RE.sub("", text).strip()
-    likes = 0
+    likes = None
     suffix_match = _RENDERED_DOM_REPLY_SUFFIX_RE.search(text)
     if suffix_match:
         like_value = suffix_match.group("likes")
@@ -971,7 +979,7 @@ def _extract_rendered_dom_snapshot_comments(
             likes=likes,
             is_reply=is_reply,
             parent_comment_id=parent_comment_id,
-            reply_count=0,
+            reply_count=None,
             reply_depth=1 if is_reply else 0,
             post_shortcode=normalized_shortcode,
             post_url=post_url,
@@ -983,7 +991,6 @@ def _extract_rendered_dom_snapshot_comments(
         if is_reply and current_parent is not None:
             current_parent.replies.append(comment)
             current_parent.reply_count_observed = len(current_parent.replies)
-            current_parent.reply_count = max(int(current_parent.reply_count or 0), len(current_parent.replies))
             continue
         comments.append(comment)
         current_parent = comment
@@ -1015,17 +1022,17 @@ def _graphql_comment_timestamp(node: Mapping[str, Any]) -> int:
     return 0
 
 
-def _graphql_comment_likes(node: Mapping[str, Any]) -> int:
-    for key in ("comment_like_count", "like_count", "likes"):
-        parsed = _safe_non_negative_int(node.get(key))
+def _graphql_comment_likes(node: Mapping[str, Any]) -> int | None:
+    for key in ("comment_like_count", "like_count", "likesCount", "likes"):
+        parsed = source_count(node.get(key))
         if parsed is not None:
             return parsed
     edge_liked_by = node.get("edge_liked_by")
     if isinstance(edge_liked_by, Mapping):
-        parsed = _safe_non_negative_int(edge_liked_by.get("count"))
+        parsed = source_count(edge_liked_by.get("count"))
         if parsed is not None:
             return parsed
-    return 0
+    return None
 
 
 def _graphql_comment_reply_edge(node: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -1260,11 +1267,11 @@ def _graphql_comment_to_instagram_comment(
 
     reply_edge = _graphql_comment_reply_edge(node)
     native_counts = [
-        _safe_non_negative_int(node.get(key))
+        source_count(node.get(key))
         for key in ("child_comment_count", "childCommentCount", "repliesCount", "reply_count", "replies_count")
     ]
     if reply_edge:
-        native_counts.append(_safe_non_negative_int(reply_edge.get("count")))
+        native_counts.append(source_count(reply_edge.get("count")))
     # Match retained native parsing and resume hydration. A sparse zero alias
     # cannot suppress a larger count supplied by the same source observation.
     reply_count = max((count for count in native_counts if count is not None), default=None)
@@ -3290,6 +3297,10 @@ class InstagramCommentsFetchResult:
     # social.scrape_jobs.metadata.comment_failures by the job runner.
     # Operational metadata only; not promoted to a comments-table column.
     failed_comment_ids: list[dict[str, Any]] = field(default_factory=list)
+    facebook_observation: tuple[int, str, datetime] | None = None
+    post_metrics: dict[str, PostMetricObservation] = field(default_factory=dict)
+    post_details: dict[str, Any] | None = field(default=None, repr=False)
+    post_details_observed_at: datetime | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -3897,6 +3908,9 @@ class InstagramCommentsScraplingFetcher:
         strict_native_exhaustion: bool = False,
         use_embedded_reply_proof: bool = False,
         verify_public_pagination: bool = False,
+        observe_facebook_count: bool = False,
+        observe_post_metrics: bool = False,
+        include_post_details: bool = False,
     ) -> InstagramCommentsFetchResult:
         # Bug #2: accept the degraded-expected-counts signal from the job runner
         # (set when _load_expected_comment_counts hit a transient DB error) and
@@ -3923,12 +3937,107 @@ class InstagramCommentsScraplingFetcher:
             strict_native_exhaustion=strict_native_exhaustion,
             use_embedded_reply_proof=use_embedded_reply_proof,
             verify_public_pagination=verify_public_pagination,
+            observe_facebook_count=observe_facebook_count,
+            observe_post_metrics=observe_post_metrics,
+            include_post_details=include_post_details,
         )
-        if expected_count_unknown and isinstance(result, InstagramCommentsFetchResult):
+        if (
+            expected_count_unknown
+            and isinstance(result, InstagramCommentsFetchResult)
+            and (not include_post_details or result.reported_comment_count is None)
+        ):
             meta = dict(result.diagnostic_metadata or {})
             meta["expected_count_unknown"] = True
             result.diagnostic_metadata = meta
+        if include_post_details:
+            result.diagnostic_metadata["post_details_observed"] = result.post_details is not None
+        if observe_facebook_count:
+            relay = result.diagnostic_metadata.get("relay_comments") or {}
+            native = relay.get("facebook_native_observation")
+            details: dict[str, Any] = {}
+            if native is not None:
+                result.facebook_observation = (
+                    native,
+                    relay.get("facebook_native_source_field") or "fb_comment_count",
+                    datetime.fromisoformat(relay["facebook_native_observed_at"]),
+                )
+                outcome = "native_observed"
+            elif not strict_native_exhaustion and not result.fetch_failed and not result.auth_failed:
+                result.facebook_observation = await self._observe_public_facebook_panel(shortcode, details)
+                outcome = "panel_observed" if result.facebook_observation else "panel_unavailable"
+            elif result.fetch_failed or result.auth_failed:
+                outcome = "skipped_fetch_failure"
+            else:
+                outcome = "native_unavailable"
+            result.diagnostic_metadata["facebook_panel"] = {"outcome": outcome, **details}
         return result
+
+    async def _observe_public_facebook_panel(
+        self, shortcode: str, details: dict[str, Any]
+    ) -> tuple[int, str, datetime] | None:
+        """Use one isolated anonymous Chromium context; failure is non-fatal."""
+        from .facebook_panel import inspect_panel_page, panel_count
+
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", shortcode):
+            details["reason"] = "invalid_shortcode"
+            return None
+
+        async def render() -> tuple[int, str, datetime] | None:
+            details["stage"] = "browser_start"
+            from playwright.async_api import async_playwright
+
+            async with async_playwright() as playwright:
+                browser = await playwright.chromium.launch(headless=True)
+                try:
+                    context = await browser.new_context(locale=SCRAPLING_BROWSER_LOCALE)
+                    try:
+                        page = await context.new_page()
+                        page.set_default_timeout(12_000)
+                        details["stage"] = "navigation"
+                        response = await page.goto(
+                            f"https://www.instagram.com/p/{shortcode}/", wait_until="domcontentloaded", timeout=12_000
+                        )
+                        details["http_status"] = response.status if response else None
+                        if response is None or response.status >= 400:
+                            details["reason"] = "navigation_failed"
+                            return None
+                        details["stage"] = "inspect_panel"
+                        try:
+                            state = await inspect_panel_page(page, shortcode)
+                        finally:
+                            details["login_redirect"] = "/accounts/login" in urlparse(page.url).path
+                        details["stage"] = "parse_notice"
+                        for key in ("expanded", "scoped", "login_prompt", "notice_text_visible"):
+                            details[key] = state[key]
+                        count = panel_count(
+                            str(state.get("html") or ""),
+                            shortcode,
+                            str(state.get("url") or ""),
+                            state.get("gated") is not False,
+                        )
+                        if count is not None:
+                            return count, "facebook_comments_notice", datetime.now(UTC)
+                        if state["gated"]:
+                            details["reason"] = "login_or_left_post"
+                        elif not state["scoped"]:
+                            details["reason"] = "post_panel_unidentified"
+                        elif state["notice_text_visible"]:
+                            details["reason"] = "unverified_notice"
+                        else:
+                            details["reason"] = "notice_absent"
+                        return None
+                    finally:
+                        await context.close()
+                finally:
+                    await browser.close()
+
+        try:
+            return await asyncio.wait_for(render(), timeout=15.0)
+        except Exception as exc:  # The optional observation must not interrupt comment collection.
+            details["reason"] = "login_redirect" if details.get("login_redirect") else "render_error"
+            details["error_type"] = type(exc).__name__
+            logger.info("Anonymous Facebook panel observation unavailable")
+            return None
 
     async def _fetch_comments_for_shortcode_impl(
         self,
@@ -3953,6 +4062,9 @@ class InstagramCommentsScraplingFetcher:
         strict_native_exhaustion: bool = False,
         use_embedded_reply_proof: bool = False,
         verify_public_pagination: bool = False,
+        observe_facebook_count: bool = False,
+        observe_post_metrics: bool = False,
+        include_post_details: bool = False,
     ) -> InstagramCommentsFetchResult:
         requested_load_strategy = str(load_strategy or _COMMENTS_LOAD_STRATEGY_CURSOR_API).strip().lower()
         selected_load_strategy = normalize_comments_load_strategy(load_strategy)
@@ -3962,6 +4074,10 @@ class InstagramCommentsScraplingFetcher:
             raise ValueError("Public comments require the public Relay transport")
         if strict_native_exhaustion and (not public_relay_load or not getattr(self, "_public_only", False)):
             raise ValueError("Durable public Relay requires public-only construction")
+        if include_post_details and (not public_relay_load or not getattr(self, "_public_only", False)):
+            raise ValueError("Combined post details and comments require public-only Relay construction")
+        if include_post_details and not strict_native_exhaustion:
+            verify_public_pagination = True
         strategy_lane_order: list[str] = [
             _COMMENTS_LOAD_STRATEGY_PUBLIC_RELAY if public_relay_load else _COMMENTS_LOAD_STRATEGY_CURSOR_API
         ]
@@ -4044,6 +4160,9 @@ class InstagramCommentsScraplingFetcher:
                 strict_native_exhaustion=strict_native_exhaustion,
                 fetch_replies=fetch_replies,
                 verify_public_pagination=verify_public_pagination,
+                observe_facebook_count=observe_facebook_count,
+                observe_post_metrics=observe_post_metrics,
+                include_post_details=include_post_details,
                 use_embedded_reply_proof=(
                     use_embedded_reply_proof
                     and not strict_native_exhaustion
@@ -4053,6 +4172,9 @@ class InstagramCommentsScraplingFetcher:
                     and not public_relay_resume
                 ),
             )
+            post_details = relay_metadata.pop("post_details", None)
+            post_details_observed_at = relay_metadata.pop("post_details_observed_at", None)
+            reported_comments = relay_metadata.get("selected_post_reported_count", expected_comments)
             if strict_native_exhaustion:
                 reason = str(relay_metadata.get("reason") or "source_incomplete")
                 complete = relay_metadata.get("native_complete") is True
@@ -4067,17 +4189,20 @@ class InstagramCommentsScraplingFetcher:
                     comments=relay_comments,
                     fetch_failed=not (complete or parents_complete),
                     fetch_reason="pagination_complete" if complete or parents_complete else reason,
-                    reported_comment_count=expected_comments,
+                    reported_comment_count=reported_comments,
                     request_count=self._request_count,
                     retryable=not (complete or parents_complete),
                     diagnostic_metadata={"public_relay": True, "relay_comments": relay_metadata},
                     public_block_signal=_classify_public_block_signal(reason),
+                    post_details=post_details,
+                    post_details_observed_at=post_details_observed_at,
+                    post_metrics=relay_metadata.get("post_metrics") or {},
                 )
             _ensure_child_reply_phase(relay_comments)
             recovered_count = flattened_comment_count(relay_comments)
             relay_terminal_reason = str(relay_metadata.get("reason") or "").strip() or None
             public_comments_metadata = _public_comments_coverage_metadata(
-                advertised_count=expected_comments,
+                advertised_count=reported_comments,
                 recovered_count=recovered_count,
                 terminal_reason=relay_terminal_reason,
                 max_comments=max_comments,
@@ -4125,7 +4250,7 @@ class InstagramCommentsScraplingFetcher:
                 last_top_level_cursor_param=None,
                 next_top_level_cursor_param=None,
                 observed_comment_count=recovered_count,
-                expected_comment_count=expected_comments,
+                expected_comment_count=reported_comments,
                 pages_seen=pages_seen,
                 diagnostic_metadata={
                     "public_comments": dict(public_comments_metadata),
@@ -4180,7 +4305,7 @@ class InstagramCommentsScraplingFetcher:
                 # instead of collapsing it to the bare classification. Fall back
                 # to the classification only when the relay gave no reason.
                 fetch_reason=(relay_terminal_reason or classification),
-                reported_comment_count=expected_comments,
+                reported_comment_count=reported_comments,
                 request_count=self._request_count,
                 retryable=public_retryable,
                 reply_checkpoints=[],
@@ -4188,6 +4313,9 @@ class InstagramCommentsScraplingFetcher:
                 diagnostic_metadata=diagnostic_metadata,
                 failed_comment_ids=[],
                 public_block_signal=public_block_signal,
+                post_metrics=relay_metadata.get("post_metrics") or {},
+                post_details=post_details,
+                post_details_observed_at=post_details_observed_at,
             )
 
         # Opt-in durable ingestion inventory is already committed evidence. It
@@ -6628,6 +6756,9 @@ class InstagramCommentsScraplingFetcher:
         fetch_replies: bool = True,
         use_embedded_reply_proof: bool = False,
         verify_public_pagination: bool = False,
+        observe_facebook_count: bool = False,
+        observe_post_metrics: bool = False,
+        include_post_details: bool = False,
     ) -> tuple[list[InstagramComment], dict[str, Any]]:
         from .reply_scheduler import ReplyDeadlineExceeded
 
@@ -6677,6 +6808,7 @@ class InstagramCommentsScraplingFetcher:
         }
         resume = dict(durable_resume or {}) if strict_native_exhaustion else {}
         top_resume = dict(resume.get("top") or {})
+        public_document = PublicPostDocument()
 
         async def run_relay_attempt(
             *,
@@ -6686,6 +6818,7 @@ class InstagramCommentsScraplingFetcher:
             viewer_id: str,
             relay_is_logged_in: bool,
         ) -> tuple[list[InstagramComment], dict[str, Any]]:
+            nonlocal public_document
             attempt_metadata: dict[str, Any] = {
                 "media_id": normalized_media_id,
                 "target_count": target_count,
@@ -6732,13 +6865,55 @@ class InstagramCommentsScraplingFetcher:
             self._record_response_bytes(page_response)
             attempt_metadata["post_page_status"] = status_code
             if status_code >= 400 or 300 <= status_code < 400:
-                attempt_metadata["post_page_location"] = _safe_location(page_response)
-                return [], {"reason": "graphql_relay_post_page_unavailable", **attempt_metadata}
+                location = _safe_location(page_response)
+                attempt_metadata["post_page_location"] = location
+                reason = "graphql_relay_post_page_unavailable"
+                if auth_mode == "public" and 300 <= status_code < 400 and location.rstrip("/") == "/accounts/login":
+                    reason = PUBLIC_BLOCK_SIGNAL_LOGIN_REQUIRED
+                return [], {"reason": reason, **attempt_metadata}
 
-            context = _extract_logged_out_graphql_context(
-                _response_text(page_response),
-                media_id=normalized_media_id,
-            )
+            html = _response_text(page_response)
+            context = _extract_logged_out_graphql_context(html, media_id=normalized_media_id)
+            post_count_evidence: dict[str, Any] = {}
+            if auth_mode == "public":
+                public_document = read_public_post_document(
+                    html,
+                    shortcode=normalized_shortcode,
+                    media_id=normalized_media_id,
+                    include_post_details=include_post_details,
+                )
+                if public_document.post_details is not None:
+                    detail = public_document.post_details
+                    attempt_metadata["post_details"] = detail
+                    attempt_metadata["post_details_observed_at"] = datetime.now(UTC)
+                    if not (detail.get("comment_count_hidden") is True or detail.get("comments_count_hidden") is True):
+                        native = observations_from_raw(detail, source_surface="instagram_post_details")[
+                            "post_reported_count"
+                        ]
+                        if native["value"] is not None:
+                            field = native["source_field"]
+                            attempt_metadata["selected_post_reported_count"] = native["value"]
+                            if field == "edge_media_to_comment.count":
+                                post_count_evidence["edge_media_to_comment"] = {"count": native["value"]}
+                            else:
+                                post_count_evidence[field] = native["value"]
+            if observe_facebook_count and not relay_is_logged_in:
+                from .facebook_panel import native_count_with_field
+
+                native = native_count_with_field(
+                    html, normalized_shortcode, media_id=normalized_media_id if strict_public else None
+                )
+                if native is not None:
+                    value, source_field = native
+                    attempt_metadata["facebook_native_observation"] = value
+                    attempt_metadata["facebook_native_source_field"] = source_field
+                    attempt_metadata["facebook_native_observed_at"] = datetime.now(UTC).isoformat()
+                    post_count_evidence[source_field] = value
+            if strict_public and include_post_details and post_count_evidence:
+                self._observe_source_payload(
+                    "public_post_counts",
+                    {"shortcode": normalized_shortcode, "pk": normalized_media_id, **post_count_evidence},
+                )
             attempt_metadata["context"] = {
                 "has_lsd": bool(context.get("lsd")),
                 "has_jazoest": bool(context.get("jazoest")),
@@ -7187,7 +7362,7 @@ class InstagramCommentsScraplingFetcher:
                             )
                         ):
                             return comments, {"reason": "graphql_relay_unproved_pagination", **attempt_metadata}
-                    if verify_public_pagination and flattened_comment_count(comments) >= max_comments:
+                    if verify_public_pagination and 0 < max_comments <= flattened_comment_count(comments):
                         return comments, {"reason": "max_comments_reached", **attempt_metadata}
                     children_hydrated = False
                     if (
@@ -7381,8 +7556,47 @@ class InstagramCommentsScraplingFetcher:
             )
             mode_attempts.append(public_metadata)
             public_metadata["mode_attempts"] = mode_attempt_summaries()
-            if public_comments:
+            if observe_post_metrics and public_document.post_metrics:
+                public_metadata["post_metrics"] = public_document.post_metrics
+            if public_comments or public_metadata.get("native_complete") is True:
                 public_metadata["fallback_source"] = "public_relay_comments"
+                for comment in iter_flattened_comments(public_comments):
+                    if comment.likes is None:
+                        comment.likes = public_document.comment_likes.get(comment.comment_id)
+                if observe_post_metrics and max_comments > 0:
+                    observations = public_document.post_metrics
+                    owner = public_document.reel_owner
+                    if (
+                        owner
+                        and "video_play_count" not in observations
+                        and _classify_public_block_signal(public_metadata.get("reason")) == PUBLIC_BLOCK_SIGNAL_NONE
+                        and await self._pace_api_requests(deadline=relay_deadline)
+                    ):
+                        try:
+                            self._prepare_credentials(public_client.cookies)
+                            permit = self._before_source("public_reels_grid_metrics")
+                            mark_sent = getattr(self._before_source_request, "mark_sent", None)
+                            if mark_sent is not None:
+                                mark_sent(permit)
+                            self._request_count += 1
+                            response = await public_client.get(
+                                f"https://www.instagram.com/{owner}/reels/",
+                                headers=public_headers,
+                            )
+                            self._observe_source_failure(response)
+                            self._record_response_bytes(response)
+                            if _status_code(response) == 200:
+                                plays = read_reels_grid_plays(
+                                    _response_text(response),
+                                    owner=owner,
+                                    shortcode=normalized_shortcode,
+                                    media_id=normalized_media_id,
+                                )
+                                if plays is not None:
+                                    observations["video_play_count"] = plays
+                        except TRANSPORT_EXC_TYPES as exc:
+                            logger.debug("Public reel metrics unavailable: %s", type(exc).__name__)
+                    public_metadata["post_metrics"] = observations
                 return public_comments, public_metadata
 
         last_metadata = mode_attempts[-1] if mode_attempts else metadata
@@ -8038,8 +8252,7 @@ class InstagramCommentsScraplingFetcher:
                     )
                     after_count = reply_count_observed(parent)
                     merged_count = max(0, after_count - before_count)
-                    if parent.reply_count is not None and after_count > parent.reply_count:
-                        parent.reply_count = after_count
+                    parent.reply_count_observed = after_count
                     metadata["fetched_replies"] += len(child_comments)
                     metadata["merged_replies"] += merged_count
                     metadata["parents_with_replies"] += 1
@@ -9960,6 +10173,7 @@ class InstagramCommentsScraplingFetcher:
             "relay_bootstrap",
             "graphql_comments",
             "graphql_replies",
+            "public_reels_grid_metrics",
         }:
             raise RuntimeError("Public comments cannot enter an authenticated or browser transport")
         self._prepare_credentials()

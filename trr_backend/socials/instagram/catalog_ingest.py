@@ -11,7 +11,12 @@ from typing import TYPE_CHECKING, Any
 from trr_backend.socials.control_plane.run_lifecycle import _legacy_module as _published_legacy_module
 from trr_backend.socials.instagram import payload_sidecars as _payload_sidecars
 from trr_backend.socials.instagram.comment_counts import capture_detail_observations, merge_observations
-from trr_backend.socials.instagram.post_normalizer import _REPOST_COUNT_ALIASES, _extract_repost_count
+from trr_backend.socials.instagram.comments_scrapling.post_metrics import POST_METRICS_KEY
+from trr_backend.socials.instagram.post_normalizer import (
+    _REPOST_COUNT_ALIASES,
+    _extract_repost_count,
+    _extract_share_count,
+)
 from trr_backend.socials.provider_registry import (
     LateNamespaceProvider,
     LateProviderProxy,
@@ -359,6 +364,7 @@ _INSTAGRAM_THIN_PRESERVE_OPTIONAL_KEYS = {
     "video_play_count",
 }
 _INSTAGRAM_POST_BATCH_SIZE = 100
+_PUBLIC_PERMALINK_METADATA_SOURCE = "public_permalink"
 _MISSING_INSTAGRAM_METRIC = object()
 _INSTAGRAM_LIKE_HIDDEN_KEYS = {
     "like_and_view_counts_disabled",
@@ -525,10 +531,6 @@ def _instagram_catalog_views_metric(post: Any, raw_data: Mapping[str, Any]) -> i
             "videoViewCount",
             "view_count",
             "views_count",
-            "play_count",
-            "video_play_count",
-            "videoPlayCount",
-            "playCount",
             "viewCount",
         ),
     )
@@ -662,6 +664,8 @@ def _instagram_post_payload(
     media_mirror_last_attempt_at = _coerce_dt(getattr(post, "media_mirror_last_attempt_at", None))
     media_mirror_last_job_id = str(getattr(post, "media_mirror_last_job_id", "") or "").strip() or None
     metadata_scraped_at = _coerce_dt(getattr(post, "metadata_scraped_at", None))
+    is_guest_detail = getattr(post, "metadata_source", None) == _PUBLIC_PERMALINK_METADATA_SOURCE
+    source_observed_at = metadata_scraped_at if is_guest_detail else None
     duration_seconds = getattr(post, "duration_seconds", None)
     try:
         duration_seconds = int(duration_seconds) if duration_seconds is not None else None
@@ -692,8 +696,13 @@ def _instagram_post_payload(
                 )
                 or {}
             )
-    count_observation_update = merge_observations(raw_data, existing_row.get("raw_data") or {}, observed_at=_now_utc())
+    previous_raw_data = existing_row.get("raw_data") or {}
+    count_observation_update = merge_observations(
+        raw_data, previous_raw_data, observed_at=source_observed_at or _now_utc()
+    )
     existing_views = _normalize_non_negative_int(existing_row.get("views"))
+    if POST_METRICS_KEY in previous_raw_data:
+        raw_data.setdefault(POST_METRICS_KEY, previous_raw_data[POST_METRICS_KEY])
     if incoming_raw_data_is_thin:
         existing_raw_data = existing_row.get("raw_data")
         if isinstance(existing_raw_data, dict) and existing_raw_data:
@@ -770,6 +779,22 @@ def _instagram_post_payload(
     fb_like_count = getattr(post, "fb_like_count", None)
     if fb_like_count is None:
         fb_like_count = facebook_crosspost_payload.get("likes_count")
+    from trr_backend.socials.instagram.post_details import metric_observations
+
+    exact_source = getattr(post, "post_detail_source", None)
+    native_metrics = metric_observations(
+        exact_source if isinstance(exact_source, dict) else raw_data,
+        observed_at=crosspost_observed_at or metadata_scraped_at or _now_utc(),
+    )
+    if fb_like_count is None:
+        fb_like_count = native_metrics.get("fb_like_count", {}).get("value")
+    if fb_comment_count is None:
+        fb_comment_count = native_metrics.get("fb_comment_count", {}).get("value")
+    fb_play_count = getattr(post, "fb_play_count", None)
+    if fb_play_count is None:
+        fb_play_count = facebook_crosspost_payload.get("plays_count")
+    if fb_play_count is None:
+        fb_play_count = native_metrics.get("fb_play_count", {}).get("value")
     is_shared_to_fb = getattr(post, "is_shared_to_fb", None)
     if is_shared_to_fb is None:
         is_shared_to_fb = facebook_crosspost_payload.get("is_shared_to_fb")
@@ -795,6 +820,7 @@ def _instagram_post_payload(
         for value in (
             fb_comment_count,
             fb_like_count,
+            fb_play_count,
             is_shared_to_fb,
             crosspost_metadata,
             social_context,
@@ -812,6 +838,7 @@ def _instagram_post_payload(
         facebook_crosspost_payload = {
             "comments_count": fb_comment_count,
             "likes_count": fb_like_count,
+            "plays_count": fb_play_count,
             "is_shared_to_fb": is_shared_to_fb if isinstance(is_shared_to_fb, bool) else None,
             "post_id": facebook_post_id,
             "post_url": facebook_post_url,
@@ -826,7 +853,7 @@ def _instagram_post_payload(
         incoming_count_raw = dict(raw_data_raw) if isinstance(raw_data_raw, dict) else {}
         incoming_count_raw["facebook_crosspost"] = facebook_crosspost_payload
         count_observation_update = merge_observations(
-            incoming_count_raw, existing_row.get("raw_data") or {}, observed_at=_now_utc()
+            incoming_count_raw, existing_row.get("raw_data") or {}, observed_at=source_observed_at or _now_utc()
         )
     raw_data.update(count_observation_update)
     reported_comments = max(
@@ -846,7 +873,7 @@ def _instagram_post_payload(
         "comments_count": reported_comments,
         "views": resolved_views,
         "posted_at": posted_at,
-        "scraped_at": _now_utc(),
+        "scraped_at": source_observed_at or _now_utc(),
         "raw_data": raw_data,
         "source_account": account,
     }
@@ -961,6 +988,8 @@ def _instagram_post_payload(
     if isinstance(asset_manifest, dict) and _instagram_posts_has_column("asset_manifest", conn=conn):
         optional_payload["asset_manifest"] = asset_manifest
     for key, value in optional_payload.items():
+        if key == "video_play_count" and value is None:
+            continue
         if incoming_raw_data_is_thin and key in _INSTAGRAM_THIN_PRESERVE_OPTIONAL_KEYS and value is None:
             continue
         if _instagram_posts_has_column(key, conn=conn):
@@ -971,6 +1000,7 @@ def _instagram_post_payload(
         facebook_crosspost_columns = {
             "fb_comment_count": fb_comment_count,
             "fb_like_count": fb_like_count,
+            "fb_play_count": fb_play_count,
             "is_shared_to_fb": is_shared_to_fb if isinstance(is_shared_to_fb, bool) else None,
             "crosspost_metadata": crosspost_metadata,
             "social_context": social_context,
@@ -980,6 +1010,8 @@ def _instagram_post_payload(
             "facebook_crosspost_source": crosspost_source,
         }
         for key, value in facebook_crosspost_columns.items():
+            if value is None or value == {}:
+                continue
             if _instagram_posts_has_column(key, conn=conn):
                 payload[key] = value
 
@@ -1041,7 +1073,9 @@ def _upsert_instagram_post(
         if payload is None:
             return None
         row = _pg_upsert("instagram_posts", payload, conflict_col="shortcode", conn=tx_conn)
-        sidecar = _payload_sidecars.post_sidecar_payload(legacy_row=row or {}, payload=payload)
+        sidecar = _payload_sidecars.post_sidecar_payload(
+            legacy_row=row or {}, payload=payload, native_source=getattr(post, "post_detail_source", None)
+        )
         if sidecar is not None:
             _payload_sidecars.upsert_post_payloads([sidecar], conn=tx_conn)
         canonical = _sync_instagram_canonical_post(legacy_row=row, payload=payload, post=post, conn=tx_conn)
@@ -1066,6 +1100,52 @@ def _instagram_payload_batches(records: list[tuple[dict[str, Any], Any]]):
         yield batch
 
 
+def _lock_instagram_detail_observations(shortcodes: list[str], *, conn: Any) -> dict[str, datetime | None]:
+    """Serialize guest detail writes with canonical writers and legacy row writers."""
+    if conn.autocommit:
+        raise RuntimeError("Guest Post Details writes require a transaction")
+    with pg.db_cursor(conn=conn, label="instagram_detail_observation_lock") as cur:
+        cur.execute(
+            """
+            select pg_advisory_xact_lock(hashtextextended('instagram:post:' || requested.shortcode, 0))
+            from unnest(%s::text[]) as requested(shortcode)
+            order by requested.shortcode
+            """,
+            [shortcodes],
+        )
+        # Read in separate statements after lock waits so the timestamps include
+        # commits from writers that held a lock before this transaction.
+        cur.execute(
+            """
+            select shortcode, greatest(scraped_at, metadata_scraped_at) as observed_at
+            from social.instagram_posts
+            where shortcode = any(%s)
+            order by shortcode
+            for update
+            """,
+            [shortcodes],
+        )
+        timestamps = {row["shortcode"]: row["observed_at"] for row in cur.fetchall()}
+        if not timestamps:
+            return timestamps
+        cur.execute(
+            """
+            select p.shortcode, s.payload_updated_at as observed_at
+            from social.instagram_post_payloads s
+            join social.instagram_posts p on p.id = s.post_id
+            where p.shortcode = any(%s)
+            order by p.shortcode
+            for update of s
+            """,
+            [list(timestamps)],
+        )
+        for row in cur.fetchall():
+            previous = timestamps[row["shortcode"]]
+            if previous is None or row["observed_at"] > previous:
+                timestamps[row["shortcode"]] = row["observed_at"]
+        return timestamps
+
+
 def _batch_upsert_instagram_posts(
     context: SeasonContext | None,
     *,
@@ -1074,6 +1154,7 @@ def _batch_upsert_instagram_posts(
     posts: list[Any],
     conn: Any | None = None,
     detail_targets: Mapping[str, Mapping[str, Any]] | None = None,
+    stale_detail_shortcodes: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Batch upsert legacy social.instagram_posts rows and sync canonical rows."""
     _sync_core_overrides()
@@ -1082,6 +1163,14 @@ def _batch_upsert_instagram_posts(
         _instagram_post_payload,
     )
     with _payload_sidecars.payload_write_transaction(conn, label="instagram_post_payload_batch_dual_write") as tx_conn:
+        guest_shortcodes = sorted(
+            {
+                str(post.shortcode).strip()
+                for post in posts
+                if getattr(post, "metadata_source", None) == _PUBLIC_PERMALINK_METADATA_SOURCE
+            }
+        )
+        guest_baseline = _lock_instagram_detail_observations(guest_shortcodes, conn=tx_conn) if guest_shortcodes else {}
         existing_by_shortcode: dict[str, dict[str, Any]] = {}
         local_payload_builder = _LOCAL_ROOM_FUNCTIONS.get("_instagram_post_payload", _instagram_post_payload)
         if payload_builder is local_payload_builder:
@@ -1097,6 +1186,19 @@ def _batch_upsert_instagram_posts(
                 )
         records_by_key: dict[str, tuple[dict[str, Any], Any]] = {}
         for post in posts:
+            shortcode = str(getattr(post, "shortcode", "") or "").strip()
+            if getattr(post, "metadata_source", None) == _PUBLIC_PERMALINK_METADATA_SOURCE:
+                capture_at = _coerce_dt(getattr(post, "metadata_scraped_at", None))
+                if capture_at is None:
+                    raise RuntimeError("Guest Post Details capture timestamp is required")
+                if shortcode not in guest_baseline:
+                    # Legacy Post Details targets an existing catalog row.
+                    continue
+                if (baseline := guest_baseline[shortcode]) is not None and capture_at < baseline:
+                    if stale_detail_shortcodes is not None:
+                        stale_detail_shortcodes.add(shortcode)
+                    continue
+                guest_baseline[shortcode] = capture_at
             builder_kwargs: dict[str, Any] = {
                 "job_id": job_id,
                 "account": account,
@@ -1104,7 +1206,6 @@ def _batch_upsert_instagram_posts(
                 "conn": tx_conn,
             }
             if payload_builder is local_payload_builder:
-                shortcode = str(getattr(post, "shortcode", "") or "").strip()
                 builder_kwargs["existing_row"] = existing_by_shortcode.get(shortcode, {})
             payload = payload_builder(context, **builder_kwargs)
             if payload is not None:
@@ -1133,18 +1234,41 @@ def _batch_upsert_instagram_posts(
                     str(payload.get("shortcode") or "").strip(): (payload, post) for payload, post in grouped_records
                 }
                 sidecars: list[dict[str, Any]] = []
+                guest_sidecar_captures = []
                 canonical_records: list[tuple[Mapping[str, Any], Mapping[str, Any], Any]] = []
                 for row in grouped_rows:
                     shortcode = str((row or {}).get("shortcode") or "").strip()
                     record = records_by_shortcode.get(shortcode)
                     if record is not None:
                         payload, post = record
-                        sidecar = _payload_sidecars.post_sidecar_payload(legacy_row=row or {}, payload=payload)
+                        sidecar = _payload_sidecars.post_sidecar_payload(
+                            legacy_row=row or {},
+                            payload=payload,
+                            native_source=getattr(post, "post_detail_source", None),
+                        )
+                        if getattr(post, "metadata_source", None) == _PUBLIC_PERMALINK_METADATA_SOURCE:
+                            if sidecar is None:
+                                raise RuntimeError("Guest Post Details sidecar is required")
+                            guest_sidecar_captures.append((sidecar["post_id"], payload["scraped_at"]))
                         if sidecar is not None:
                             sidecars.append(sidecar)
                         canonical_records.append((row, payload, post))
                     rows.append(row)
                 sidecar_rows = _payload_sidecars.upsert_post_payloads(sidecars, conn=tx_conn)
+                if guest_sidecar_captures:
+                    stamped_rows = pg.execute_values_returning(
+                        """
+                        update social.instagram_post_payloads s
+                        set payload_updated_at = captures.observed_at
+                        from (values %s) as captures(post_id, observed_at)
+                        where s.post_id = captures.post_id::uuid
+                        returning s.post_id
+                        """,
+                        guest_sidecar_captures,
+                        conn=tx_conn,
+                    )
+                    if len(stamped_rows) != len(guest_sidecar_captures):
+                        raise RuntimeError("Guest Post Details sidecar observation is incomplete")
                 if detail_targets is not None:
                     expected = set(records_by_shortcode)
                     if (
@@ -1231,6 +1355,13 @@ def _shared_catalog_instagram_post_payload(
                 child_posts_data = list(existing_children)
     raw_data.update(count_observation_update)
     resolved_repost_count = _instagram_repost_count_from_post(post, raw_data)
+    if resolved_repost_count is not None:
+        raw_data.setdefault("media_repost_count", resolved_repost_count)
+    shares_observed = _extract_share_count(raw_data)
+    if shares_observed is None and existing_row:
+        previous_shares = _extract_share_count(dict(existing_row.get("raw_data") or {}))
+        if previous_shares is not None:
+            raw_data["share_count"] = previous_shares
     payload = _shared_catalog_payload_base(
         source_id=shortcode,
         account_handle=account_handle,
@@ -1260,7 +1391,7 @@ def _shared_catalog_instagram_post_payload(
         likes=getattr(post, "likes", None),
         comments_count=getattr(post, "comments", None),
         views=getattr(post, "video_views_observed", None),
-        shares=resolved_repost_count,
+        shares=shares_observed,
         raw_data=raw_data,
         run_id=run_id,
         music_info=getattr(post, "music_info", None),
@@ -1271,6 +1402,10 @@ def _shared_catalog_instagram_post_payload(
         video_play_count=getattr(post, "video_play_count", None),
         video_duration=getattr(post, "video_duration", None),
     )
+    if shares_observed is None:
+        payload.pop("shares", None)
+    if getattr(post, "video_play_count", None) is None:
+        payload.pop("video_play_count", None)
     return _apply_instagram_catalog_metric_semantics(payload, post=post, raw_data=raw_data)
 
 
@@ -2438,6 +2573,7 @@ def classify_instagram_detail_refresh_need(
     force_network_detail_fetch: bool = False,
     skip_detail_fetch: bool = False,
     require_fresh_metadata: bool = False,
+    require_permalink_proof: bool = False,
     now_utc: Any | None = None,
     stale_metadata_age: timedelta | None = None,
 ) -> dict[str, Any]:
@@ -2472,7 +2608,7 @@ def classify_instagram_detail_refresh_need(
         normalized_tasks & {"permalink_metadata", "permalink_metadata_refresh", "facebook_crosspost_refresh"}
     )
     permalink_missing = permalink_metadata_required and not str(row.get("permalink") or row.get("url") or "").strip()
-    metadata_stale = bool(require_fresh_metadata) and _instagram_detail_metadata_is_stale(
+    metadata_stale = (require_fresh_metadata or require_permalink_proof) and _instagram_detail_metadata_is_stale(
         row,
         now_utc=now_utc,
         stale_metadata_age=stale_metadata_age,
@@ -2490,7 +2626,9 @@ def classify_instagram_detail_refresh_need(
         fetch_needed = True
         reasons.append("force_network_detail_fetch")
     else:
-        if metrics_missing:
+        if require_permalink_proof and row.get("metadata_source") != _PUBLIC_PERMALINK_METADATA_SOURCE:
+            reasons.append("missing_permalink_evidence")
+        if metrics_missing and not require_permalink_proof:
             reasons.append("metrics_unavailable")
         if source_media_missing:
             reasons.append("missing_required_source_media")
@@ -2498,14 +2636,17 @@ def classify_instagram_detail_refresh_need(
             reasons.append("missing_required_permalink_metadata")
         if metadata_stale:
             reasons.append("stale_metadata")
-        if incomplete_carousel:
+        if incomplete_carousel and not require_permalink_proof:
             reasons.append("incomplete_carousel")
         if known_edit or policy_changed:
             reasons.append("metadata_invalidated")
         fetch_needed = bool(reasons)
 
     satisfaction_source = "none"
-    if not fetch_needed and not metrics_missing:
+    if not fetch_needed and require_permalink_proof:
+        if not skip_detail_fetch:
+            satisfaction_source = "existing"
+    elif not fetch_needed and not metrics_missing:
         if gallery_likes_available or gallery_comments_available or gallery_views_available:
             satisfaction_source = "gallery"
         else:
@@ -2874,20 +3015,26 @@ def _scrape_shared_instagram_post_details_refresh(
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     _sync_core_overrides()
+    from requests import RequestException
+
     from trr_backend.socials.instagram import ScrapeConfig
+    from trr_backend.socials.instagram.constants import instagram_post_permalink
+    from trr_backend.socials.instagram.permalink_metadata import (
+        fetch_guest_permalink_media_item,
+        normalize_instagram_media_id,
+        permalink_media_matches,
+    )
+    from trr_backend.socials.instagram.request_client import InstagramRequestFailure
 
     account_execution = _room_callable("_shared_instagram_account_execution", _shared_instagram_account_execution)
     build_scraper = _room_callable("_build_shared_instagram_scraper", _build_shared_instagram_scraper)
-    auth_validation = _room_callable(
-        "_shared_instagram_frontier_auth_validation",
-        _shared_instagram_frontier_auth_validation,
-    )
     selected_tasks_raw = config.get("selected_tasks") or config.get("effective_selected_tasks") or []
     batch_upsert_instagram_posts = _room_callable("_batch_upsert_instagram_posts", _batch_upsert_instagram_posts)
     if isinstance(selected_tasks_raw, str):
         selected_tasks = [task.strip() for task in selected_tasks_raw.split(",") if task.strip()]
     else:
         selected_tasks = [str(task).strip() for task in (selected_tasks_raw or []) if str(task).strip()]
+    require_permalink_proof = any(task.lower().replace("-", "_") == "post_details" for task in selected_tasks)
     refresh_policy = _instagram_detail_refresh_policy(config)
     dry_run = _instagram_detail_refresh_dry_run_enabled(policy=refresh_policy, config=config)
     skip_detail_fetch = bool(config.get("details_refresh_skip_detail_fetch")) or dry_run
@@ -2920,10 +3067,7 @@ def _scrape_shared_instagram_post_details_refresh(
         heartbeat_cb=_shared_instagram_account_lock_heartbeat(progress_cb),
         lock_scope=detail_refresh_lock_scope,
     ):
-        auth_allowed, _auth_reason = auth_validation(config)
-        scraper = (
-            build_scraper(authenticated=True, browser_account_id=account_handle) if auth_allowed else None
-        ) or build_scraper(browser_account_id=account_handle)
+        scraper = build_scraper(authenticated=False)
         detail_config = ScrapeConfig(
             username=account_handle,
             hashtags=[],
@@ -3001,7 +3145,7 @@ def _scrape_shared_instagram_post_details_refresh(
                 saved_posts=0,
             )
 
-        if dry_run or skip_detail_fetch or force_network_detail_fetch:
+        if skip_detail_fetch or force_network_detail_fetch or require_permalink_proof:
             metrics_index = {}
         else:
             try:
@@ -3076,12 +3220,15 @@ def _scrape_shared_instagram_post_details_refresh(
     def _flush_pending_writes(*, force: bool = False) -> None:
         nonlocal details_refresh_write_batches, media_mirror_jobs_enqueued
         nonlocal media_mirror_job_enqueue_errors, media_mirror_enqueue_batches, media_mirror_jobs_deduped
+        nonlocal details_refreshed_posts, details_refresh_errors
         if dry_run or not pending_writes:
             return
         if not force and len(pending_writes) < write_batch_size:
             return
         batch = list(pending_writes)
         committed_rows = []
+        missing_detail_writes = 0
+        stale_details: set[str] = set()
         batch_seen = set(media_mirror_job_post_ids_seen)
         batch_enqueued = batch_deduped = batch_errors = 0
         batch_enqueue_attempted = False
@@ -3091,7 +3238,12 @@ def _scrape_shared_instagram_post_details_refresh(
                 {
                     str(row.get("shortcode") or ""): row
                     for row in batch_upsert_instagram_posts(
-                        None, job_id=job_id, account=account_handle, posts=parsed_posts, conn=details_conn
+                        None,
+                        job_id=job_id,
+                        account=account_handle,
+                        posts=parsed_posts,
+                        conn=details_conn,
+                        **({"stale_detail_shortcodes": stale_details} if require_permalink_proof else {}),
                     )
                 }
                 if parsed_posts
@@ -3119,7 +3271,12 @@ def _scrape_shared_instagram_post_details_refresh(
                         "views": item.get("views"),
                     }
                 if parsed_post is not None:
-                    upserted = written_by_shortcode.get(str(parsed_post.shortcode), refreshed_row)
+                    upserted = written_by_shortcode.get(str(parsed_post.shortcode))
+                    if require_permalink_proof and not upserted:
+                        if str(parsed_post.shortcode) not in stale_details:
+                            missing_detail_writes += 1
+                        continue
+                    stale_details.discard(str(parsed_post.shortcode))
                     refreshed_row = dict(upserted or refreshed_row)
                 if media_followups_enabled and refreshed_row:
                     followup_post_id = str(refreshed_row.get("id") or post_db_id or "").strip()
@@ -3156,6 +3313,14 @@ def _scrape_shared_instagram_post_details_refresh(
                 committed_rows.append(dict(refreshed_row))
         del pending_writes[: len(batch)]
         refreshed_rows.extend(committed_rows)
+        if require_permalink_proof and not skip_detail_fetch:
+            details_refreshed_posts += len(committed_rows)
+            if missing_detail_writes:
+                details_refresh_errors += missing_detail_writes
+                details_refresh_error_reasons["detail_write_missing"] += missing_detail_writes
+            if stale_details:
+                details_refresh_errors += len(stale_details)
+                details_refresh_error_reasons["detail_capture_stale"] += len(stale_details)
         media_mirror_job_post_ids_seen.update(batch_seen)
         media_mirror_jobs_enqueued += batch_enqueued
         media_mirror_jobs_deduped += batch_deduped
@@ -3207,6 +3372,7 @@ def _scrape_shared_instagram_post_details_refresh(
                 force_network_detail_fetch=force_network_detail_fetch,
                 skip_detail_fetch=skip_detail_fetch,
                 require_fresh_metadata=require_fresh_metadata,
+                require_permalink_proof=require_permalink_proof,
                 now_utc=now_utc,
                 stale_metadata_age=stale_metadata_age,
             )
@@ -3231,13 +3397,68 @@ def _scrape_shared_instagram_post_details_refresh(
                     detail_fetch_skipped = True
                 else:
                     details_refresh_detail_fetch_attempts += 1
-                    post_payload = scraper.fetch_post_info(shortcode, delay=detail_config.delay_seconds)
-                    node = _extract_instagram_post_detail_node(post_payload)
+                    if require_permalink_proof:
+                        time_module.sleep(max(0, detail_config.delay_seconds))
+                        expected_media_id = normalize_instagram_media_id(existing_row.get("media_id"))
+                        preferred_url = instagram_post_permalink(
+                            shortcode, media_type=existing_row.get("media_type"), raw_data=existing_row.get("raw_data")
+                        )
+                        try:
+                            node = fetch_guest_permalink_media_item(
+                                preferred_url or shortcode, expected_media_id=expected_media_id
+                            )
+                        except InstagramRequestFailure as exc:
+                            details_refresh_errors += 1
+                            details_refresh_error_reasons[exc.error_code] += 1
+                            continue
+                        except RequestException:
+                            details_refresh_errors += 1
+                            details_refresh_error_reasons["public_permalink_network_error"] += 1
+                            continue
+                        if not node or not permalink_media_matches(
+                            node, shortcode, expected_media_id=expected_media_id
+                        ):
+                            details_refresh_errors += 1
+                            reason = "public_permalink_identity_mismatch" if node else "public_permalink_unresolved"
+                            details_refresh_error_reasons[reason] += 1
+                            continue
+                    else:
+                        post_payload = scraper.fetch_post_info(shortcode, delay=detail_config.delay_seconds)
+                        node = _extract_instagram_post_detail_node(post_payload)
                     if node:
-                        parsed_post = scraper._parse_post_node(node, detail_config)  # noqa: SLF001
+                        parsed_post = scraper._parse_post_node(  # noqa: SLF001
+                            {**node, "shortcode": shortcode} if require_permalink_proof else node, detail_config
+                        )
                         if parsed_post is not None:
-                            capture_detail_observations(parsed_post, node, observed_at=_now_utc())
-            if parsed_post is not None and legacy_inline_enrichment:
+                            observed_at = _now_utc()
+                            capture_detail_observations(parsed_post, node, observed_at=observed_at)
+                            if require_permalink_proof:
+                                parsed_post.post_detail_source = node
+                                parsed_post.metadata_source = _PUBLIC_PERMALINK_METADATA_SOURCE
+                                if not parsed_post.taken_at and (
+                                    posted_at := _coerce_dt(existing_row.get("posted_at"))
+                                ):
+                                    parsed_post.taken_at = int(posted_at.timestamp())
+                                if not parsed_post.pk and (stored_media_id := existing_row.get("media_id")):
+                                    parsed_post.pk = str(stored_media_id)
+                                if not parsed_post.caption and not any(
+                                    key in node for key in ("caption", "caption_text", "edge_media_to_caption")
+                                ):
+                                    parsed_post.caption = existing_row.get("caption")
+                                if not parsed_post.media_urls:
+                                    parsed_post.media_urls = _as_text_list(existing_row.get("media_urls"))
+                                if not parsed_post.thumbnail_url:
+                                    parsed_post.thumbnail_url = existing_row.get("thumbnail_url")
+                                _mark_instagram_metadata_attempt(post=parsed_post, now_utc=observed_at, success=True)
+                    if require_permalink_proof and parsed_post is None:
+                        details_refresh_errors += 1
+                        details_refresh_error_reasons["public_permalink_parse_failed"] += 1
+                        continue
+            if require_permalink_proof and detail_fetch_skipped:
+                details_refresh_skipped_required_fields += 1
+                details_refresh_error_reasons["detail_fetch_skipped_limit_missing_permalink_evidence"] += 1
+                continue
+            if parsed_post is not None and legacy_inline_enrichment and not require_permalink_proof:
                 try:
                     _enrich_instagram_post_from_permalink(post=parsed_post, scraper=scraper, now_utc=now_utc)
                 except Exception:  # noqa: BLE001
@@ -3253,7 +3474,7 @@ def _scrape_shared_instagram_post_details_refresh(
                         error_code="metadata_enrichment_exception",
                     )
                     details_refresh_error_reasons["metadata_enrichment_exception"] += 1
-            if parsed_post is not None and not legacy_inline_enrichment:
+            if parsed_post is not None and not (legacy_inline_enrichment or require_permalink_proof):
                 if not str(getattr(parsed_post, "metadata_source", "") or "").strip():
                     parsed_post.metadata_source = "api_permalink"
                 _mark_instagram_metadata_attempt(post=parsed_post, now_utc=now_utc, success=True)
@@ -3336,7 +3557,7 @@ def _scrape_shared_instagram_post_details_refresh(
             if unresolved_required_detail_fields:
                 details_refresh_skipped_required_fields += 1
                 details_refresh_error_reasons["detail_fetch_skipped_limit_missing_required_fields"] += 1
-            else:
+            elif not require_permalink_proof:
                 details_refreshed_posts += 1
             _emit_progress(phase="details_refresh_update", posts_checked=index, saved_posts=details_refreshed_posts)
         except Exception:  # noqa: BLE001
@@ -3348,7 +3569,12 @@ def _scrape_shared_instagram_post_details_refresh(
                 shortcode,
             )
 
+    saved_before_final_write = details_refreshed_posts
     _flush_pending_writes(force=True)
+    if require_permalink_proof and details_refreshed_posts > saved_before_final_write:
+        _emit_progress(
+            phase="details_refresh_update", posts_checked=len(existing_posts), saved_posts=details_refreshed_posts
+        )
 
     details_refresh_completion_target_posts = (
         len(existing_posts) if detail_shard_count > 1 else all_existing_posts_count

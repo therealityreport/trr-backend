@@ -147,6 +147,11 @@ def serialize_media_result(result: MediaResult) -> dict[str, Any]:
     stamp = utc_timestamp(snapshot.observed_at)
     payload = {
         "shortcode": snapshot.shortcode,
+        **(
+            {"original_file_hashes": sorted(set(result.required_file_hashes).union(result.file_metadata))}
+            if result.file_metadata or result.required_file_hashes
+            else {}
+        ),
         **({"inventory_fingerprint": dict(snapshot.inventory_fingerprint)} if snapshot.inventory_fingerprint else {}),
         **(
             {"result_inventory_fingerprint": dict(snapshot.result_inventory_fingerprint)}
@@ -219,8 +224,15 @@ def _decode_media_result(payload: dict[str, Any]) -> MediaResult:
                 "thumbnail_url expected_media_count comments_complete avatars_complete unavailable_avatars "
                 "include_comment_avatars media comments avatars media_result"
             ),
-            optional="inventory_fingerprint result_inventory_fingerprint comment_settlement",
+            optional="inventory_fingerprint result_inventory_fingerprint comment_settlement original_file_hashes",
         )
+        original_hashes = payload.get("original_file_hashes", [])
+        if not isinstance(original_hashes, list) or len(original_hashes) > 512:
+            raise InvalidSourceError("Invalid original file inventory")
+        for digest in original_hashes:
+            _hash(digest)
+        if original_hashes != sorted(set(original_hashes)):
+            raise InvalidSourceError("Original file original_hashes must be unique and sorted")
         marker = _object(payload["ingestion_media"], required="version observed_at")
         if marker["version"] != MEDIA_REPLAY_VERSION:
             raise InvalidSourceError("Unsupported media inventory version")
@@ -498,7 +510,13 @@ def _decode_media_result(payload: dict[str, Any]) -> MediaResult:
             raise InvalidSourceError("Tagged avatars differ from verified output")
         if tagged:
             post["hosted_tagged_profile_pics"] = tagged
-        return MediaResult(source, post, comments, tuple(dict(item) for item in result["avatars"]))
+        return MediaResult(
+            source,
+            post,
+            comments,
+            tuple(dict(item) for item in result["avatars"]),
+            required_file_hashes=tuple(original_hashes),
+        )
     except InvalidSourceError:
         raise
     except (ValueError, KeyError, TypeError, AttributeError) as error:

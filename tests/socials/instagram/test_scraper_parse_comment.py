@@ -54,7 +54,7 @@ def test_parse_comment_preserves_reported_reply_count_when_inline_previews_prese
 
 
 def test_parse_comment_records_observed_count_when_no_reported_count():
-    """When IG omits ``child_comment_count``, ``reply_count`` stays 0 (so the
+    """When IG omits ``child_comment_count``, ``reply_count`` stays unknown (so the
     fetcher will pull the full reply tail) and the observed count is captured
     separately for the persistence layer.
     """
@@ -71,7 +71,8 @@ def test_parse_comment_records_observed_count_when_no_reported_count():
 
     comment = scraper._parse_comment(payload, shortcode="ABC123", post_url="https://www.instagram.com/p/ABC123/")
 
-    assert comment.reply_count == 0  # was wrongly forced to 1 by the old code
+    assert comment.reply_count is None
+    assert comment.likes is None
     assert comment.reply_count_observed == 1
 
 
@@ -174,7 +175,7 @@ def test_instagram_comment_direct_construction_keeps_metadata_defaults():
     assert comment.phase is None
     assert comment.status == "Active"
     assert comment.meta_ai_comment_type == "NONE"
-    assert comment.child_comment_count == 0
+    assert comment.child_comment_count is None
     assert comment.cursor_payload == {}
 
 

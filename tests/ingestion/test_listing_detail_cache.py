@@ -1,6 +1,5 @@
 """Pure listing/detail-cache composition; no source calls or database connections."""
 
-import copy
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
@@ -41,14 +40,7 @@ def derive(raw):
     )
     native = parse_listing_page(evidence.read(pinned=True)).posts[0]
     normalized = normalize_post_source(native, account="fixture_account")
-    source = _listing_post_source(
-        native,
-        normalized,
-        evidence=evidence,
-        evidence_id="listing-evidence-1",
-        run_id="current-run",
-        page_key="page:root",
-    )
+    source = _listing_post_source(native)
     return source, native, normalized, evidence
 
 
@@ -70,27 +62,11 @@ def eligible(source, normalized, *, force=False):
     )
 
 
-def test_complete_listing_satisfies_existing_cache_without_detail_fetch():
+def test_complete_listing_still_requires_a_permalink_capture():
     source, native, normalized, evidence = derive(node())
-    assert eligible(native, normalized).reason == "detail_proof_missing"
-    decision = eligible(source, normalized)
-    assert decision.eligible and decision.reason == "complete_detail_snapshot_fresh"
-    assert decision.observed_at == evidence.captured_at == CAPTURED.astimezone(UTC)
-    assert source["detail_snapshot"]["media_count"] == 1
-    assert source["detail_snapshot"]["observed_at"] == evidence.captured_at.isoformat()
-    assert source["detail_snapshot"]["evidence_reference"] == {
-        "evidence_id": "listing-evidence-1",
-        "run_id": "current-run",
-        "stage": "listing",
-        "target_key": "page:root",
-        "captured_at": evidence.captured_at.isoformat(),
-        "content_hash": evidence.content_hash,
-        "parser_version": evidence.parser_version,
-        "schema_version": evidence.schema_version,
-    }
-    # The immutable page evidence never acquires derived detail-stage content.
-    assert "detail_snapshot" not in native
-    assert parse_listing_page(evidence.read(pinned=True)).posts[0] == native
+    assert source == native
+    assert not eligible(source, normalized).eligible
+    assert eligible(source, normalized).reason == "detail_proof_missing"
     assert evidence.source_identity.startswith("instagram:listing:")
 
 
@@ -108,9 +84,9 @@ def test_incomplete_listing_stays_listing_only(missing):
 def test_force_still_requires_detail_refetch_and_stale_listing_is_not_freshened():
     source, _, normalized, _ = derive(node())
     assert eligible(source, normalized, force=True).reason == "forced_refetch"
-    stale = copy.deepcopy(source)
-    stale["detail_snapshot"]["observed_at"] = (NOW - timedelta(hours=24)).isoformat()
-    assert eligible(stale, normalized).reason == "metrics_stale"
+    assert eligible(source, normalized).reason == "detail_proof_missing"
+    forged = {**node(), "detail_snapshot": {"coverage_version": 3, "surface": "permalink"}}
+    assert "detail_snapshot" not in _listing_post_source(forged)
 
 
 def test_carousel_requires_declared_slide_inventory():
@@ -129,12 +105,12 @@ def test_carousel_requires_declared_slide_inventory():
         {"node": {"__typename": "GraphVideo", "video_url": "https://cdn.example/slide2.mp4"}}
     )
     source, _, normalized, _ = derive(raw)
-    assert source["detail_snapshot"]["media_count"] == 2
-    assert eligible(source, normalized).eligible
+    assert len(normalized.media_urls) == 2
+    assert eligible(source, normalized).reason == "detail_proof_missing"
 
 
 def test_existing_cache_rejects_hidden_listing_metrics():
     raw = node()
     raw["like_and_view_counts_disabled"] = True
     source, _, normalized, _ = derive(raw)
-    assert eligible(source, normalized).reason == "source_metrics_unknown"
+    assert eligible(source, normalized).reason == "detail_proof_missing"

@@ -269,7 +269,7 @@ def test_exact_source_reuse_downloads_once_and_preserves_distinct_manifest_roles
     )
 
 
-def test_distinct_source_urls_with_identical_bytes_keep_separate_objects():
+def test_distinct_source_urls_with_identical_bytes_share_an_original_and_probe():
     client = Storage()
     other = SOURCE + "&oe=different-delivery"
     downloaded = []
@@ -283,8 +283,11 @@ def test_distinct_source_urls_with_identical_bytes_keep_separate_objects():
     cover, media = originals["cover"], originals["media"]
     assert downloaded == [SOURCE, other]
     assert cover["sha256"] == media[0]["sha256"]
-    assert cover["storage_key"] != media[0]["storage_key"]
-    assert len(client.writes) == 12
+    assert cover["storage_key"] == media[0]["storage_key"]
+    assert len(client.writes) == 11
+    assert list(result.file_metadata) == [cover["sha256"]]
+    assert result.file_metadata[cover["sha256"]]["roles"] == ["cover", "media_01"]
+    assert "tags" not in cover
 
 
 @pytest.mark.parametrize("shared_key", [False, True])
@@ -1821,3 +1824,79 @@ def test_avatar_reuse_requires_identical_cached_proof():
     result = mirror_snapshot(source, storage(opener=opener), check=noop, request=noop)
     assert downloads == [SOURCE, SOURCE]  # Cover and uncached avatar; cached proof cannot replace fresh hosting.
     assert len(result.avatars) == 2 and result.avatars[0]["hosted_url"] != result.avatars[1]["hosted_url"]
+
+
+def test_selected_tracks_and_best_slide_cover_are_probed_once_and_stay_private():
+    from trr_backend.ingestion.replay import _decode_media_result, serialize_media_result
+
+    cdn = "https://scontent.cdninstagram.com/"
+    small, large, audio, subtitle, manifest = (
+        cdn + name for name in ("small.png", "large.png", "a.wav", "en.vtt", "m.mpd")
+    )
+    mpd = (
+        '<MPD><Period><AdaptationSet mimeType="audio/wav"><Representation id="a">'
+        f"<BaseURL>{audio}</BaseURL></Representation></AdaptationSet></Period></MPD>"
+    ).encode()
+    bodies = {
+        SOURCE: (image_bytes(), "image/png"),
+        large: (image_bytes("blue"), "image/png"),
+        manifest: (mpd, "application/dash+xml"),
+        audio: (b"RIFF" + b"\0" * 4 + b"WAVE" + b"\0" * 20, "audio/wav"),
+        subtitle: (b"WEBVTT\nLanguage: en\n\n00:00:00.000 --> 00:00:01.000\nHello\n", "text/vtt"),
+    }
+    requests_made = []
+
+    def opener(_client, url, **_kwargs):
+        requests_made.append(url)
+        body, kind = bodies[url]
+        return Response(body, headers={"Content-Type": kind})
+
+    def asset(role, url, **extras):
+        return {"role": role, "url": url, "slide_index": 0, **extras}
+
+    source = snapshot(
+        detail_assets=(
+            asset("cover", small, width=2, height=2),
+            asset("cover", large, width=12, height=8),
+            asset("manifest", manifest),
+            asset("audio", audio),
+            asset("subtitle", subtitle, language="en"),
+            asset("subtitle", subtitle, language="fr"),
+        )
+    )
+    result = mirror_snapshot(source, storage(opener=opener), check=noop, request=noop)
+    assert set(requests_made) == set(bodies) and len(requests_made) == len(bodies)
+    file = result.file_metadata[hashlib.sha256(bodies[subtitle][0]).hexdigest()]
+    assert file["tags"]["format"]["tags"] == {"Language": "en"}
+    assert [s["language"] for s in file["sources"]] == ["en", "fr"]
+    assert file["url"].startswith("https://media.example/")
+    assert len(result.file_metadata) == 5
+    sealed = serialize_media_result(result)
+    assert sealed["original_file_hashes"] == sorted(result.file_metadata)
+    assert "document_text" not in str(sealed) and "Language" not in str(sealed)
+    replayed = _decode_media_result(sealed)
+    assert replayed.required_file_hashes == tuple(sorted(result.file_metadata)) and not replayed.file_metadata
+
+
+def test_media_replay_requires_private_original_records(media_database):
+    from trr_backend.ingestion.canonical import CanonicalWriteError
+    from trr_backend.ingestion.replay import _decode_media_result, serialize_media_result
+
+    owned, _, source = launch_media(media_database)
+    _, transaction = media_database
+    result = mirror_snapshot(source, storage(), check=noop, request=noop)
+    replayed = _decode_media_result(serialize_media_result(result))
+    args = {
+        "run_id": owned["run_id"],
+        "account": owned["account"],
+        "target_key": source.shortcode,
+        "observed_at": source.observed_at,
+    }
+    with pytest.raises(CanonicalWriteError, match="Original file metadata is missing"), transaction() as conn:
+        write_media(conn, result=replayed, **args)
+    with transaction() as conn:
+        write_media(conn, result=result, **args)
+    with transaction() as conn, conn.cursor() as cur:
+        write_media(conn, result=replayed, **args)
+        cur.execute("select file_metadata from social.instagram_post_payloads where post_id=%s", (source.post_id,))
+        assert set(cur.fetchone()[0]) == set(replayed.required_file_hashes)

@@ -19144,9 +19144,15 @@ def _count_stored_comments(post_ids: list[str], platform: str, *, conn: Any | No
     if not normalized_post_ids:
         return {}
     active_filter = " and is_missing = false" if _comment_lifecycle_supported(table, conn=conn) else ""
+    if platform == "instagram":
+        from trr_backend.socials.instagram.comment_counts import comment_source_snapshot_type_sql
+
+        has_typed_source = _column_exists("social", table, "source_snapshot_type", conn=conn)
+        snapshot_type = comment_source_snapshot_type_sql("c", typed_column=has_typed_source)
+        active_filter += f" and {snapshot_type} <> 'listing_inline_sample'"
     query = (
         f"SELECT {fk_col}::text AS pid, count(*)::int AS cnt "
-        f"FROM social.{table} WHERE {fk_col} = any(%s::uuid[]){active_filter} GROUP BY {fk_col}"
+        f"FROM social.{table} c WHERE {fk_col} = any(%s::uuid[]){active_filter} GROUP BY {fk_col}"
     )
     if conn is not None:
         with pg.db_cursor(conn=conn, label="count_stored_comments") as cur:
@@ -19166,10 +19172,14 @@ def _count_stored_instagram_comment_breakdown(
     if not normalized_post_ids:
         return {}
 
+    from trr_backend.socials.instagram.comment_counts import comment_source_snapshot_type_sql
+
     lifecycle_supported = _comment_lifecycle_supported("instagram_comments", conn=conn)
     active_condition = "c.is_missing is not true" if lifecycle_supported else "true"
     missing_condition = "c.is_missing is true" if lifecycle_supported else "false"
-    fb_crosspost_condition = "coalesce(c.source_snapshot_type, '') = 'fb_crosspost'"
+    snapshot_type = comment_source_snapshot_type_sql(
+        "c", typed_column=_column_exists("social", "instagram_comments", "source_snapshot_type", conn=conn)
+    )
     parent_external_expr = "nullif(coalesce(c.parent_comment_external_id, ''), '')"
     reply_depth_expr = "coalesce(c.reply_depth, 0)"
     reply_condition = f"""
@@ -19185,24 +19195,21 @@ def _count_stored_instagram_comment_breakdown(
           c.post_id::text as pid,
           count(*) filter (
             where {active_condition}
-              and not ({fb_crosspost_condition})
               and not {reply_condition}
           )::int as saved_parent_comments,
           count(*) filter (
             where {active_condition}
-              and not ({fb_crosspost_condition})
               and {reply_condition}
           )::int as saved_child_replies,
           count(*) filter (
             where {active_condition}
-              and not ({fb_crosspost_condition})
           )::int as saved_comments,
           count(*) filter (
             where {missing_condition}
-              and not ({fb_crosspost_condition})
           )::int as classified_missing_comments
         from social.instagram_comments c
         where c.post_id = any(%s::uuid[])
+          and {snapshot_type} not in ('fb_crosspost', 'listing_inline_sample')
         group by c.post_id
     """
     if conn is not None:
@@ -19882,7 +19889,7 @@ def _mark_missing_comments_for_anchor(
         return 0
 
     sql = f"""
-        update social.{table}
+        update social.{table} as c
         set
           is_missing = true,
           missing_at = coalesce(missing_at, now())
@@ -19890,6 +19897,12 @@ def _mark_missing_comments_for_anchor(
           and is_missing = false
     """
     params = [anchor_id]
+    if normalized_platform == "instagram":
+        from trr_backend.socials.instagram.comment_counts import comment_source_snapshot_type_sql
+
+        has_typed_source = _column_exists("social", table, "source_snapshot_type", conn=conn)
+        snapshot_type = comment_source_snapshot_type_sql("c", typed_column=has_typed_source)
+        sql += f" and {snapshot_type} <> 'listing_inline_sample'"
     if observed_comment_ids:
         placeholders = ",".join(["%s"] * len(observed_comment_ids))
         sql += f" and {external_id_col} not in ({placeholders})"
@@ -20836,7 +20849,7 @@ def _pg_upsert(
         raise ValueError(f"conflict columns {missing_conflict_cols!r} missing in payload for table {table}")
     col_list = ", ".join(cols)
     placeholders = ", ".join(["%s"] * len(cols))
-    updates = ", ".join(f"{c} = EXCLUDED.{c}" for c in cols if c not in conflict_cols)
+    updates = _build_upsert_update_clause(table, [c for c in cols if c not in conflict_cols], None)
     if not updates:
         raise ValueError(f"table {table} upsert payload must include at least one non-conflict column")
     conflict_list = ", ".join(conflict_cols)
@@ -21196,9 +21209,16 @@ def _build_upsert_update_clause(
     behavior for every other caller.
     """
     preserve = {str(column).strip() for column in (coalesce_preserve_cols or []) if str(column).strip()}
+    count_values: dict[str, str] = {}
+    if table == "instagram_comments" and "raw_data" in updates:
+        from trr_backend.socials.instagram.comment_metric_observations import comment_count_conflict_values
+
+        count_values = comment_count_conflict_values()
     clauses: list[str] = []
     for column in updates:
-        if column in preserve:
+        if column in count_values:
+            clauses.append(f"{column} = {count_values[column]}")
+        elif column in preserve:
             clauses.append(f"{column} = COALESCE(EXCLUDED.{column}, social.{table}.{column})")
         else:
             clauses.append(f"{column} = EXCLUDED.{column}")
@@ -22223,6 +22243,8 @@ def _instagram_canonical_post_payload(
     payload: Mapping[str, Any],
     post: Any,
 ) -> dict[str, Any]:
+    from trr_backend.socials.instagram.post_normalizer import _extract_share_count
+
     shortcode = str(payload.get("shortcode") or "").strip()
     raw_data = _metadata_dict(payload.get("raw_data"))
     owner_handle = str(payload.get("username") or payload.get("source_account") or "").strip().lstrip("@") or None
@@ -22233,12 +22255,7 @@ def _instagram_canonical_post_payload(
         payload.get("comments_count"),
         legacy_row.get("comments_count"),
     )
-    share_count = _max_normalized_non_negative_int(
-        payload.get("media_repost_count"),
-        payload.get("shares"),
-        legacy_row.get("media_repost_count"),
-        legacy_row.get("shares"),
-    )
+    share_count = _normalize_non_negative_int(_extract_share_count(raw_data))
     view_count = _max_normalized_non_negative_int(payload.get("views"), legacy_row.get("views"))
     return {
         "platform": "instagram",
@@ -22467,7 +22484,7 @@ def _sync_instagram_canonical_posts(
     ids = {row["source_id"]: row["id"] for row in rows}
     if detail_targets is not None and (set(ids) != set(detail_targets) or len(rows) != len(detail_targets)):
         raise RuntimeError("Required Post Details canonical rows are incomplete")
-    refs, observations = [], []
+    refs, observations, permalink_observations = [], [], []
     for (legacy_row, payload, post), canonical in zip(records, canonical_payloads, strict=True):
         post_id = ids[canonical["source_id"]]
         legacy_pk = str(legacy_row["id"])
@@ -22483,19 +22500,21 @@ def _sync_instagram_canonical_posts(
         )
         raw_data = _metadata_dict(payload.get("raw_data"))
         record_target = detail_targets.get(canonical["source_id"]) if detail_targets is not None else None
-        observations.append(
-            (
-                "instagram",
-                post_id,
-                "instagram_posts",
-                legacy_pk,
-                canonical["canonical_url"],
-                _json_dumps(raw_data),
-                _json_dumps({key: value for key, value in canonical.items() if key != "platform"}),
-                record_target["run_id"] if record_target else None,
-                record_target["source_id"] if record_target else None,
-            )
+        observation = (
+            "instagram",
+            post_id,
+            "instagram_posts",
+            legacy_pk,
+            canonical["canonical_url"],
+            _json_dumps(raw_data),
+            _json_dumps({key: value for key, value in canonical.items() if key != "platform"}),
+            record_target["run_id"] if record_target else None,
+            record_target["source_id"] if record_target else None,
         )
+        if getattr(post, "metadata_source", None) == "public_permalink" and payload.get("scraped_at"):
+            permalink_observations.append((*observation, payload["scraped_at"]))
+        else:
+            observations.append(observation)
         with writing_target(record_target) if record_target else nullcontext():
             _sync_instagram_canonical_post_entities(
                 canonical_post_id=post_id,
@@ -22517,16 +22536,18 @@ def _sync_instagram_canonical_posts(
         conn=conn,
         returning_columns=["post_id"],
     )
-    pg.execute_values_returning(
-        """insert into social.social_post_observations
-        (platform, post_id, source_table, source_pk, source_url, raw_payload, normalized_payload,
-         detail_run_id, detail_source_id)
-        values %s
-        on conflict (detail_run_id, detail_source_id) where detail_run_id is not null do nothing
-        returning id::text""",
-        observations,
-        conn=conn,
-    )
+    for batch, extra_column in ((observations, ""), (permalink_observations, ", observed_at")):
+        if batch:
+            pg.execute_values_returning(
+                f"""insert into social.social_post_observations
+                (platform, post_id, source_table, source_pk, source_url, raw_payload, normalized_payload,
+                 detail_run_id, detail_source_id{extra_column})
+                values %s
+                on conflict (detail_run_id, detail_source_id) where detail_run_id is not null do nothing
+                returning id::text""",
+                batch,
+                conn=conn,
+            )
 
 
 def _upsert_instagram_post(*args: Any, **kwargs: Any) -> Any:
@@ -24473,12 +24494,14 @@ def _strip_instagram_comment_metadata_raw_data(value: Any) -> Any:
 
 
 def _instagram_comment_raw_data_for_write(comment: Any) -> dict[str, Any]:
+    from trr_backend.socials.instagram.comment_metric_observations import with_comment_source_counts
+
     raw_data = comment.to_dict() if hasattr(comment, "to_dict") else {}
     if not isinstance(raw_data, Mapping):
-        return {}
-    if _instagram_comment_metadata_writes_enabled():
-        return dict(raw_data)
-    return _strip_instagram_comment_metadata_raw_data(raw_data)
+        raw_data = {}
+    if not _instagram_comment_metadata_writes_enabled():
+        raw_data = _strip_instagram_comment_metadata_raw_data(raw_data)
+    return with_comment_source_counts(raw_data, comment)
 
 
 def _metadata_bool(value: Any, *, default: bool = False) -> bool:
@@ -24678,7 +24701,10 @@ def _merge_instagram_comment_payload_for_upsert(
     existing: dict[str, Any],
     incoming: dict[str, Any],
 ) -> dict[str, Any]:
+    from trr_backend.socials.instagram.comment_metric_observations import merge_comment_count_payloads
+
     merged = {**existing, **incoming}
+    merge_comment_count_payloads(existing, merged)
     existing_ranked = bool(existing.get("is_ranked"))
     incoming_ranked = bool(incoming.get("is_ranked"))
     if existing_ranked and not incoming_ranked:
@@ -54658,11 +54684,20 @@ def _fetch_instagram_post_comment_detail_payload(
     source_id: str | None = None,
     conn: Any | None = None,
 ) -> dict[str, Any] | None:
-    """Return threaded Instagram comments by materialized post id for account catalog detail reads."""
+    """Return verified threaded Instagram comments for one catalog item."""
+    from trr_backend.socials.instagram.comment_counts import comment_source_snapshot_type_sql
+
     normalized_post_id = str(post_id or "").strip()
-    if not normalized_post_id:
+    normalized_source_id = str(source_id or "").strip()
+    if not normalized_post_id and not normalized_source_id:
         return None
-    sql = """
+    snapshot_type = comment_source_snapshot_type_sql("c", typed_column=False)
+    post_condition = (
+        "c.post_id = %s"
+        if normalized_post_id
+        else "c.post_id = (select p.id from social.instagram_posts p where p.shortcode = %s)"
+    )
+    sql = f"""
         select c.id, c.comment_id, c.parent_comment_id,
                c.username as author,
                c.user_id,
@@ -54682,7 +54717,7 @@ def _fetch_instagram_post_comment_detail_payload(
                  coalesce(to_jsonb(c) ->> 'parent_comment_external_id', ''),
                  ''
                ) as parent_comment_external_id,
-               nullif(coalesce(to_jsonb(c) ->> 'source_snapshot_type', ''), '') as source_snapshot_type,
+               nullif({snapshot_type}, '') as source_snapshot_type,
                case
                  when coalesce(to_jsonb(c) ->> 'reply_depth', '') ~ '^[0-9]+$'
                  then (to_jsonb(c) ->> 'reply_depth')::int
@@ -54697,18 +54732,20 @@ def _fetch_instagram_post_comment_detail_payload(
                nullif(coalesce(to_jsonb(c) ->> 'media_mirror_status', ''), '') as media_mirror_status,
                c.created_at
         from social.instagram_comments c
-        where c.post_id = %s
+        where {post_condition}
           and coalesce(c.is_missing, false) = false
+          and {snapshot_type} not in ('fb_crosspost', 'listing_inline_sample')
         order by c.likes desc nulls last, c.created_at asc
     """
+    params = [normalized_post_id or normalized_source_id]
     if conn is not None:
         with pg.db_cursor(conn=conn, label="instagram_post_comment_detail") as cur:
-            comments = pg.fetch_all_with_cursor(cur, sql, [normalized_post_id])
+            comments = pg.fetch_all_with_cursor(cur, sql, params)
     else:
-        comments = pg.fetch_all(sql, [normalized_post_id])
+        comments = pg.fetch_all(sql, params)
     return {
         "platform": "instagram",
-        "source_id": str(source_id or "").strip() or None,
+        "source_id": normalized_source_id or None,
         "total_comments_in_db": len(comments),
         "comments": [_serialize_comment_tree(node) for node in _thread_comments(comments)],
     }
@@ -56721,25 +56758,12 @@ def _social_account_profile_post_matches_search(item: Mapping[str, Any], query: 
     return normalized_query in search_terms["hashtags"] or normalized_query in search_terms["handle_words"]
 
 
-_INSTAGRAM_PROFILE_REPOST_METRIC_KEYS = (
-    "media_repost_count",
-    "reshare_count",
-    "reshareCount",
-    "repost_count",
-    "repostCount",
-    "share_count",
-    "shareCount",
-    "shares",
-)
 _INSTAGRAM_PROFILE_VIDEO_VIEW_METRIC_KEYS = (
     "video_view_count",
     "videoViewCount",
     "view_count",
     "viewCount",
-    "views",
-    "video_play_count",
-    "videoPlayCount",
-    "play_count",
+    "video_views_observed",
 )
 
 
@@ -56793,24 +56817,38 @@ def _social_account_profile_metric_payload(platform: str, row: Mapping[str, Any]
     replies = _normalize_non_negative_int(row.get("replies_count"))
     quotes = _normalize_non_negative_int(row.get("quotes"))
     if normalized_platform == "instagram":
-        reposts = _instagram_profile_first_metric(row, _INSTAGRAM_PROFILE_REPOST_METRIC_KEYS)
-        if reposts is None:
-            reposts = shares
+        from trr_backend.socials.instagram.comments_scrapling.post_metrics import POST_METRICS_KEY
+        from trr_backend.socials.instagram.post_normalizer import (
+            _PLAY_COUNT_ALIASES,
+            _REPOST_COUNT_ALIASES,
+            _SHARE_COUNT_ALIASES,
+        )
+
+        observations = _metadata_dict(_metadata_dict(row.get("raw_data")).get(POST_METRICS_KEY))
+
+        def observed_metric(key: str, aliases: Sequence[str]) -> int | None:
+            observed = _optional_non_negative_int(_metadata_dict(observations.get(key)).get("value"))
+            return observed if observed is not None else _instagram_profile_first_metric(row, aliases)
+
+        reposts = observed_metric("media_repost_count", _REPOST_COUNT_ALIASES)
+        reported_shares = observed_metric("share_count", _SHARE_COUNT_ALIASES)
+        plays = observed_metric("video_play_count", _PLAY_COUNT_ALIASES)
         video_views = _instagram_profile_first_metric(row, _INSTAGRAM_PROFILE_VIDEO_VIEW_METRIC_KEYS)
         if video_views is None:
-            video_views = views
+            video_views = views or None
         return {
             "likes": likes,
             "comments_count": comments,
-            "views": views,
+            "views": video_views,
             "video_views": video_views,
-            "shares": reposts,
+            "video_play_count": plays,
+            "shares": reported_shares,
             "reposts": reposts,
             "retweets": retweets,
             "replies_count": replies,
             "quotes": quotes,
             "saves": None,
-            "engagement": likes + comments + reposts + retweets + replies + quotes,
+            "engagement": likes + comments + (reposts or 0) + (reported_shares or 0) + retweets + replies + quotes,
         }
     engagement = likes + comments + shares + retweets + replies + quotes
     payload: dict[str, int | None] = {
@@ -61241,8 +61279,8 @@ def _format_instagram_profile_comment_row(row: Mapping[str, Any]) -> dict[str, A
     hosted_avatar_url = str(row.get("hosted_author_profile_pic_url") or "").strip() or None
     hd_avatar_url = str(row.get("author_profile_pic_url_hd") or "").strip() or None
     display_name = str(row.get("author_full_name") or "").strip() or None
-    likes_count = _normalize_non_negative_int(row.get("likes"))
-    replies_count = _normalize_non_negative_int(row.get("replies_count"))
+    likes_count = _metadata_int(row.get("likes"))
+    replies_count = _metadata_int(row.get("replies_count"))
     post_source_id = str(row.get("post_source_id") or "").strip()
     post_url = row.get("post_url") or (f"https://www.instagram.com/p/{post_source_id}/" if post_source_id else None)
     created_at = row.get("created_at")
@@ -61552,47 +61590,39 @@ def get_social_account_catalog_post_detail(
         ),
         None,
     )
-    if conn is not None:
-        if normalized_platform == "instagram":
-            with pg.db_cursor(conn=conn) as cur:
-                materialized_row = pg.fetch_one_with_cursor(
-                    cur,
-                    """
-                    select p.*
-                    from social.instagram_posts p
-                    where lower(coalesce(p.source_account, p.username, '')) = %s
-                      and p.shortcode = %s
-                    order by p.posted_at desc nulls last, p.id desc
-                    limit 1
-                    """,
-                    [normalized_account, normalized_source_id],
-                )
+    if normalized_platform == "instagram":
+        # The private sidecar and its new columns can roll out independently of this read.
+        sidecar_columns = _relation_columns("social", "instagram_post_payloads", conn=conn)
+        sidecar_fields = ("raw_data", "post_details", "file_metadata")
+        selected_sidecar_fields = [field for field in sidecar_fields if field in sidecar_columns]
+        sidecar_join = ""
+        sidecar_select = ""
+        if "post_id" in sidecar_columns and selected_sidecar_fields:
+            sidecar_join = "left join social.instagram_post_payloads s on s.post_id = p.id"
+            sidecar_select = "".join(f", s.{field} as __detail_{field}" for field in selected_sidecar_fields)
+        query = f"""
+            select p.*{sidecar_select}
+            from social.instagram_posts p
+            {sidecar_join}
+            where (lower(coalesce(p.source_account, p.username, '')) = %s or %s)
+              and p.shortcode = %s
+            order by p.posted_at desc nulls last, p.id desc
+            limit 1
+            """
+        # The scoped catalog lookup also authorizes the exact post for its coauthors.
+        params = [normalized_account, bool(catalog_row), normalized_source_id]
+        if conn is not None:
+            with pg.db_cursor(conn=conn, label="instagram_admin_catalog_post_detail") as cur:
+                materialized_row = pg.fetch_one_with_cursor(cur, query, params)
         else:
-            materialized_row = _fetch_social_account_profile_materialized_row(
-                normalized_platform,
-                normalized_account,
-                source_id=normalized_source_id,
-                conn=conn,
-            )
+            materialized_row = pg.fetch_one(query, params)
     else:
-        if normalized_platform == "instagram":
-            materialized_row = pg.fetch_one(
-                """
-                select p.*
-                from social.instagram_posts p
-                where lower(coalesce(p.source_account, p.username, '')) = %s
-                  and p.shortcode = %s
-                order by p.posted_at desc nulls last, p.id desc
-                limit 1
-                """,
-                [normalized_account, normalized_source_id],
-            )
-        else:
-            materialized_row = _fetch_social_account_profile_materialized_row(
-                normalized_platform,
-                normalized_account,
-                source_id=normalized_source_id,
-            )
+        materialized_row = _fetch_social_account_profile_materialized_row(
+            normalized_platform,
+            normalized_account,
+            source_id=normalized_source_id,
+            **({"conn": conn} if conn is not None else {}),
+        )
     if not catalog_row and not materialized_row:
         raise LookupError("Catalog post not found.")
 
@@ -61605,17 +61635,17 @@ def get_social_account_catalog_post_detail(
     season_id = str(merged_row.get("season_id") or "").strip() or None
     post_id = str(merged_row.get("id") or "").strip()
     detail_payload: dict[str, Any] | None = None
-    if season_id:
+    if normalized_platform == "instagram":
+        detail_payload = _fetch_instagram_post_comment_detail_payload(
+            post_id if materialized_row else None,
+            source_id=normalized_source_id,
+            conn=conn,
+        )
+    elif season_id:
         try:
             detail_payload = get_post_comments(season_id, platform=normalized_platform, source_id=normalized_source_id)
         except ValueError:
             detail_payload = None
-    if detail_payload is None and normalized_platform == "instagram" and post_id:
-        detail_payload = _fetch_instagram_post_comment_detail_payload(
-            post_id,
-            source_id=normalized_source_id,
-            conn=conn,
-        )
 
     detail_discussion_items = (
         _social_discussion_items_from_post_detail(
@@ -61799,18 +61829,35 @@ def get_social_account_catalog_post_detail(
     effective_hosted_thumbnail_url = media_selection["hosted_thumbnail_url"]
     effective_hosted_media_urls = list(media_selection["hosted_media_urls"])
 
-    metrics = _social_account_profile_metric_payload("instagram", merged_row)
+    from trr_backend.socials.instagram.comment_counts import counts_for_posts
+    from trr_backend.socials.read_models.account_profile.instagram_catalog_detail import (
+        catalog_detail_metrics,
+        catalog_metric_observations,
+    )
+
+    post_details = _as_string_mapping((materialized_row or {}).get("__detail_post_details"))
+    file_metadata = _as_string_mapping((materialized_row or {}).get("__detail_file_metadata"))
+    raw_data = {
+        **_as_string_mapping(fallback_row.get("raw_data")),
+        **_as_string_mapping(merged_row.get("raw_data")),
+        **_as_string_mapping((materialized_row or {}).get("__detail_raw_data")),
+    }
+    merged_row["raw_data"] = raw_data
+    count_contract = (detail_payload or {}).get("comment_counts") or counts_for_posts([merged_row], conn=conn).get(
+        normalized_source_id
+    )
+    dated_metrics = catalog_metric_observations(post_details, raw_data, merged_row, count_contract or {})
+    if dated_metrics or post_details:
+        post_details = {**post_details, "metrics": dated_metrics}
+    metrics, facebook_metrics = catalog_detail_metrics(merged_row, raw_data, post_details, count_contract or {})
     saved_comments = (
         _normalize_non_negative_int((detail_payload or {}).get("total_comments_in_db"))
         if detail_payload is not None
         else 0
     )
-    if post_id and saved_comments <= 0:
-        saved_comments = _count_stored_comments([post_id], "instagram", conn=conn).get(post_id, 0)
-    raw_data = _as_string_mapping(merged_row.get("raw_data"))
     raw_facebook_crosspost = _as_string_mapping(raw_data.get("facebook_crosspost"))
     external_facebook_comments = max(
-        _normalize_non_negative_int(merged_row.get("fb_comment_count")),
+        facebook_metrics["comments_count"] or 0,
         _normalize_non_negative_int(raw_facebook_crosspost.get("comments_count")),
     )
     facebook_crosspost_observed_at = _coerce_dt(
@@ -61829,7 +61876,7 @@ def get_social_account_catalog_post_detail(
         if isinstance(merged_row.get("social_context"), dict)
         else raw_facebook_crosspost.get("social_context")
     )
-    reported_comments = _normalize_non_negative_int(metrics.get("comments_count"))
+    reported_comments = metrics["comments_count"] or 0
     instagram_fetchable_comments = max(reported_comments - external_facebook_comments, 0)
     comment_completeness = {
         "reported_comments": reported_comments,
@@ -61839,16 +61886,7 @@ def get_social_account_catalog_post_detail(
         "missing_instagram_comments": max(instagram_fetchable_comments - saved_comments, 0),
     }
     facebook_crosspost = {
-        "comments_count": external_facebook_comments if external_facebook_comments > 0 else None,
-        "likes_count": (
-            _normalize_non_negative_int(merged_row.get("fb_like_count"))
-            if merged_row.get("fb_like_count") is not None
-            else (
-                _normalize_non_negative_int(raw_facebook_crosspost.get("likes_count"))
-                if raw_facebook_crosspost.get("likes_count") is not None
-                else None
-            )
-        ),
+        **facebook_metrics,
         "is_shared_to_fb": (
             merged_row.get("is_shared_to_fb")
             if isinstance(merged_row.get("is_shared_to_fb"), bool)
@@ -61902,11 +61940,6 @@ def get_social_account_catalog_post_detail(
         "hosted_profile_pic_url": str(merged_row.get("hosted_owner_profile_pic_url") or "").strip() or None,
         "is_verified": merged_row.get("owner_is_verified"),
     }
-    from trr_backend.socials.instagram.comment_counts import counts_for_posts
-
-    count_contract = (detail_payload or {}).get("comment_counts") or counts_for_posts([merged_row], conn=conn).get(
-        normalized_source_id
-    )
     saved_metrics = {**metrics, "saved_comments": saved_comments}
     assignment = _metadata_dict(catalog_row)
     payload = {
@@ -61925,6 +61958,8 @@ def get_social_account_catalog_post_detail(
             "is_edited": merged_row.get("caption_is_edited"),
             "has_translation": merged_row.get("caption_has_translation"),
         },
+        "post_details": post_details or None,
+        "file_metadata": file_metadata or None,
         "owner": owner_payload,
         "location": {
             "id": str(merged_row.get("location_id") or location_raw.get("id") or "").strip() or None,
@@ -61970,7 +62005,11 @@ def get_social_account_catalog_post_detail(
         "media_mirror_last_job_id": str(merged_row.get("media_mirror_last_job_id") or "").strip() or None,
         "post_status": post_status,
         "flags": {
-            "comments_disabled": merged_row.get("comments_disabled") or merged_row.get("is_comments_disabled"),
+            "comments_disabled": (
+                merged_row.get("comments_disabled")
+                if merged_row.get("comments_disabled") is not None
+                else merged_row.get("is_comments_disabled")
+            ),
             "commenting_disabled_for_viewer": merged_row.get("commenting_disabled_for_viewer"),
             "like_and_view_counts_disabled": merged_row.get("like_and_view_counts_disabled"),
             "is_paid_partnership": merged_row.get("is_paid_partnership"),

@@ -140,8 +140,7 @@ def test_normalize_xdt_post_extracts_rich_post_fields() -> None:
     [
         ("media_repost_count", 21, 21),
         ("repostCount", "22", 22),
-        ("reshareCount", 23, 23),
-        ("shareCount", "24", 24),
+        ("repost_count", 23, 23),
     ],
 )
 def test_normalize_instagram_post_media_repost_count_aliases(alias: str, raw_value: object, expected: int) -> None:
@@ -152,16 +151,22 @@ def test_normalize_instagram_post_media_repost_count_aliases(alias: str, raw_val
 
 @pytest.mark.parametrize("raw_value", [0, "0"])
 def test_normalize_instagram_post_media_repost_count_allows_zero(raw_value: object) -> None:
-    post = normalize_instagram_post(_repost_payload_with_alias("shareCount", raw_value), account_handle="traitors")
+    post = normalize_instagram_post(_repost_payload_with_alias("repostCount", raw_value), account_handle="traitors")
 
     assert post.media_repost_count == 0
 
 
 @pytest.mark.parametrize("raw_value", [-1, "-1", 1.5, "1.5", True])
 def test_normalize_instagram_post_media_repost_count_rejects_non_non_negative_integers(raw_value: object) -> None:
-    post = normalize_instagram_post(_repost_payload_with_alias("shareCount", raw_value), account_handle="traitors")
+    post = normalize_instagram_post(_repost_payload_with_alias("repostCount", raw_value), account_handle="traitors")
 
     assert post.media_repost_count is None
+
+
+def test_normalize_instagram_post_does_not_treat_shares_as_reposts() -> None:
+    node = {**_repost_payload_with_alias("shareCount", 24), "reshare_count": 23}
+
+    assert normalize_instagram_post(node, account_handle="traitors").media_repost_count is None
 
 
 def test_normalize_instagram_post_media_repost_count_comments_header_without_alias_returns_none() -> None:

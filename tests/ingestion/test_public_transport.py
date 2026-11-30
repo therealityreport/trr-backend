@@ -386,10 +386,10 @@ def test_native_public_html_with_incidental_auth_words_and_login_navigation_is_a
         parser_version=PARSER_VERSION,
         payload={key: value for key, value in native.items() if key != "like_count"},
     )
-    with pytest.raises(InvalidSourceError, match="required source coverage"):
-        validate_detail(
-            parse_evidence(partial, account="bravotv", stage=Stage.DETAILS, target_key="AAAABC", pinned=True)
-        )
+    coverage = validate_detail(
+        parse_evidence(partial, account="bravotv", stage=Stage.DETAILS, target_key="AAAABC", pinned=True)
+    )
+    assert coverage["media_complete"] and not coverage["likes_present"]
     assert case.events.count("count") == len(case.session.sent) == (2 if stage == "listing" else 1)
     assert case.session.closed
 

@@ -7,6 +7,8 @@ from types import SimpleNamespace
 from typing import Any
 
 from trr_backend.db import pg
+from trr_backend.socials.instagram.comment_counts import comment_source_snapshot_type_sql
+from trr_backend.socials.instagram.comments_scrapling.counts import iter_flattened_comments
 from trr_backend.socials.instagram.scraper import InstagramComment
 
 _LEGACY_NAMESPACE: dict[str, Any] | None = None
@@ -209,6 +211,7 @@ def _load_persisted_instagram_reply_topology(
             and parent.parent_comment_id is null
             {parent_external_parent_filter}
             and coalesce(parent.is_missing, false) = false
+            and {comment_source_snapshot_type_sql("parent")} <> 'listing_inline_sample'
             and parent.deleted_at is null
             and nullif(parent.comment_id, '') is not null
         ),
@@ -221,6 +224,7 @@ def _load_persisted_instagram_reply_topology(
             on reply.post_id = %s::uuid
            and ({reply_parent_match})
            and coalesce(reply.is_missing, false) = false
+           and {comment_source_snapshot_type_sql("reply")} <> 'listing_inline_sample'
            and reply.deleted_at is null
            and nullif(reply.comment_id, '') is not null
           group by parent.id
@@ -536,7 +540,11 @@ def _materialize_instagram_post_for_comments(
         thumbnail_url=catalog_row.get("thumbnail_url"),
         likes=catalog_row.get("likes"),
         comments=catalog_row.get("comments_count"),
-        video_views_observed=catalog_row.get("views"),
+        video_views_observed=(
+            catalog_row.get("views")
+            if catalog_row.get("views")
+            else (catalog_row.get("raw_data") or {}).get("video_views_observed")
+        ),
         video_views=catalog_row.get("views"),
         hosted_media_urls=list(catalog_row.get("hosted_media_urls") or []),
         hosted_thumbnail_url=catalog_row.get("hosted_thumbnail_url"),
@@ -588,6 +596,11 @@ def persist_instagram_comments_for_post(
     enable_media_followups: bool = True,
     conn: Any | None = None,
 ) -> PersistedInstagramComments:
+    if any(
+        getattr(comment, "source_snapshot_type", None) == "listing_inline_sample"
+        for comment in iter_flattened_comments(comments)
+    ):
+        raise ValueError("Listing comment samples belong to the post preview")
     if conn is None:
         with pg.db_connection() as managed_conn:
             return persist_instagram_comments_for_post(

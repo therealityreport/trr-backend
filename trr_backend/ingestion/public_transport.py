@@ -270,50 +270,43 @@ class PublicListingSource(_PublicSource):
 
 
 class PublicDetailSource(_PublicSource):
-    def __init__(self, *, shortcode, permalink_fetcher=None, **kwargs):
+    def __init__(self, *, shortcode, expected_media_id=None, permalink_fetcher=None, **kwargs):
         from trr_backend.ingestion.public_http import PublicDocumentSession
 
         if kwargs.get("session_factory") is None:
             kwargs["session_factory"] = PublicDocumentSession
         super().__init__(**kwargs)
         self.shortcode, self.permalink_fetcher = shortcode, permalink_fetcher
+        self.expected_media_id = expected_media_id
 
     def __call__(self, *, check_cancelled, on_request, source_observer):
         from trr_backend.ingestion.public_http import PUBLIC_DOCUMENT_HEADERS
-        from trr_backend.socials.instagram.permalink_metadata import fetch_permalink_media_item
-        from trr_backend.socials.instagram.public_post_extractor import parse_public_post_from_html
+        from trr_backend.socials.instagram.permalink_metadata import fetch_permalink_media_item, permalink_media_matches
 
         session = None
         try:
-            session = self._session(on_request=on_request, on_payload=lambda payload: None)
-            documents: list[str] = []
+            active_session = self._session(on_request=on_request, on_payload=lambda payload: None)
+            session = active_session
 
             class Transport:
                 def check_deadline(self):
-                    return _guard(session.check_deadline)
+                    return _guard(active_session.check_deadline)
 
                 def request(self, url, *, text=False):
-                    response = session.get(url, headers=PUBLIC_DOCUMENT_HEADERS, cookies={})
-                    if text:
-                        documents.append(response.text)
+                    response = active_session.get(url, headers=PUBLIC_DOCUMENT_HEADERS, cookies={})
                     return response.text if text else response.json()
 
             check_cancelled()
             payload = (self.permalink_fetcher or fetch_permalink_media_item)(
                 self.shortcode,
-                session=session.as_requests_session(),
+                session=active_session.as_requests_session(),
                 cookies={},
                 transport=Transport(),
+                **({"expected_media_id": self.expected_media_id} if self.expected_media_id is not None else {}),
             )
-            if not isinstance(payload, dict):
-                for document in documents:
-                    extracted = parse_public_post_from_html(document, shortcode=self.shortcode)
-                    if extracted is not None:
-                        # Keep native field presence. The presentation conversion
-                        # supplies defaults, which cannot prove detail coverage.
-                        payload = dict(extracted.raw_media)
-                        break
-            if not isinstance(payload, dict):
+            if not isinstance(payload, dict) or not permalink_media_matches(
+                payload, self.shortcode, expected_media_id=self.expected_media_id
+            ):
                 raise SourceFailure(Failure("public_detail_unresolved"))
             source_observer("details", payload)
             check_cancelled()
