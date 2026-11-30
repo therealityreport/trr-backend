@@ -285,20 +285,21 @@ class PublicDetailSource(_PublicSource):
 
         session = None
         try:
-            session = self._session(on_request=on_request, on_payload=lambda payload: None)
+            active_session = self._session(on_request=on_request, on_payload=lambda payload: None)
+            session = active_session
 
             class Transport:
                 def check_deadline(self):
-                    return _guard(session.check_deadline)
+                    return _guard(active_session.check_deadline)
 
                 def request(self, url, *, text=False):
-                    response = session.get(url, headers=PUBLIC_DOCUMENT_HEADERS, cookies={})
+                    response = active_session.get(url, headers=PUBLIC_DOCUMENT_HEADERS, cookies={})
                     return response.text if text else response.json()
 
             check_cancelled()
             payload = (self.permalink_fetcher or fetch_permalink_media_item)(
                 self.shortcode,
-                session=session.as_requests_session(),
+                session=active_session.as_requests_session(),
                 cookies={},
                 transport=Transport(),
                 **({"expected_media_id": self.expected_media_id} if self.expected_media_id is not None else {}),

@@ -406,13 +406,16 @@ def test_worker_persists_only_selected_public_permalink_counts(
 
         return detail
 
+    def unexpected_stage(*args, **kwargs):
+        pytest.fail("The selected stages must use only Post Details and Comments")
+
     worker = Worker(
         store,
-        listing_source=None,
+        listing_source=unexpected_stage,
         detail_source=details,
         comment_source=composition._comments,
-        media_loader=None,
-        media_storage=None,
+        media_loader=unexpected_stage,
+        media_storage=unexpected_stage,
     )
     reservation = {key: value for key, value in args.items() if key != "post_id"}
     if selected:

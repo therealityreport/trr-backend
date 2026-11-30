@@ -172,7 +172,7 @@ def _text(row: Mapping[str, Any], *keys: str) -> str:
 
 def _json_tracks(document: Mapping[str, Any], base: str) -> Iterable[dict[str, str] | None]:
     # Visit only known media fields, with a finite budget for both decoded and supplied mappings.
-    pending = [(document, "", 0)]
+    pending: list[tuple[object, str, int]] = [(document, "", 0)]
     for _ in range(_MAX_NODES):
         if not pending:
             break

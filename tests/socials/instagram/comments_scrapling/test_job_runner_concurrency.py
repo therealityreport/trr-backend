@@ -10,6 +10,7 @@ import pytest
 
 from trr_backend.socials.instagram.comments_scrapling.fetcher import InstagramCommentsFetchResult
 from trr_backend.socials.instagram.comments_scrapling.persistence import PersistedInstagramComments
+from trr_backend.socials.instagram.comments_scrapling.post_metrics import PostMetricObservation
 from trr_backend.socials.instagram.scraper import InstagramComment
 
 
@@ -460,7 +461,11 @@ def test_single_post_saves_post_observations_in_comment_transaction(monkeypatch:
     _patch_runner(monkeypatch, jr, repo, fetcher=fetcher, finish_calls=[], progress_calls=[], events=events)
     original = fetcher.fetch_comments_for_shortcode
     observed = datetime(2026, 11, 29, tzinfo=UTC)
-    plays = {"value": 44808, "source": "public_reels_grid.play_count", "observed_at": observed.isoformat()}
+    plays: PostMetricObservation = {
+        "value": 44808,
+        "source": "public_reels_grid.play_count",
+        "observed_at": observed.isoformat(),
+    }
 
     async def fetch(shortcode: str, **kwargs: Any) -> InstagramCommentsFetchResult:
         assert kwargs["observe_facebook_count"] is True

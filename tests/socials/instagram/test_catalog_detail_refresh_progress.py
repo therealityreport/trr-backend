@@ -82,7 +82,7 @@ def test_listing_metrics_cannot_satisfy_detail_refresh() -> None:
     assert verified["satisfaction_source"] == "existing"
 
 
-def test_legacy_guest_details_use_capture_time_and_reject_late_older_writes(isolated_postgres) -> None:
+def test_legacy_guest_details_use_capture_time_and_reject_late_older_writes(isolated_postgres, monkeypatch) -> None:
     from trr_backend.socials.instagram import InstagramScraper, ScrapeConfig
 
     initial = datetime(2026, 7, 8, tzinfo=UTC)
@@ -95,8 +95,8 @@ def test_legacy_guest_details_use_capture_time_and_reject_late_older_writes(isol
         source = {"code": shortcode, "caption": {"text": caption}, "like_count": 1, "comment_count": 0}
         post = scraper._parse_post_node(source, config)  # noqa: SLF001
         post.post_detail_source = source
-        post.metadata_source = "public_permalink"
-        post.metadata_scraped_at = observed_at
+        monkeypatch.setattr(post, "metadata_source", "public_permalink", raising=False)
+        monkeypatch.setattr(post, "metadata_scraped_at", observed_at, raising=False)
         return post
 
     with isolated_postgres() as conn, conn.cursor() as cur:

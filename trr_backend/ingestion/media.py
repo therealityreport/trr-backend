@@ -996,7 +996,8 @@ def mirror_snapshot(
             hosted_by_source_url.setdefault(url.strip(), entry)
         entry.update(source_role="media", variant_key=f"media_original_{position:02d}", generated_at=stamp)
         originals.append(entry)
-        record = files.records.get(entry.get("sha256"))
+        digest = entry.get("sha256")
+        record = files.records.get(digest) if isinstance(digest, str) else None
         role = f"media_{position:02d}"
         if record and role not in record["roles"]:
             record["roles"].append(role)

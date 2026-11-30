@@ -509,7 +509,9 @@ def test_historical_listing_samples_are_excluded_until_full_observation_promotes
             (args["post_id"], args["post_id"]),
         )
         ids = {comment_id: identity for identity, comment_id in cur.fetchall()}
-        assert load_inventory([args["target_key"]], conn=conn)[args["target_key"]]["instagram_saved_count"] == 0
+        inventory = load_inventory([args["target_key"]], conn=conn)
+        assert inventory is not None
+        assert inventory[args["target_key"]]["instagram_saved_count"] == 0
 
     result = CommentActivity(store, source([NATIVE["rest"]]), clock=lambda: OBSERVED).execute(**args)
     assert result["complete"] is True
@@ -530,7 +532,9 @@ def test_historical_listing_samples_are_excluded_until_full_observation_promotes
         "is_missing": False,
     }
     with tx() as conn:
-        assert load_inventory([args["target_key"]], conn=conn)[args["target_key"]]["instagram_saved_count"] == 2
+        inventory = load_inventory([args["target_key"]], conn=conn)
+        assert inventory is not None
+        assert inventory[args["target_key"]]["instagram_saved_count"] == 2
 
 
 def test_graphql_native_likes_and_utc_timestamp_aliases_survive_replay():

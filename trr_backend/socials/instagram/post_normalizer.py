@@ -7,6 +7,7 @@ the repository/scraper lanes that call them.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -757,7 +758,7 @@ def _extract_primary_media_urls(
     return [selected] if selected else []
 
 
-def child_media_nodes(node: dict[str, Any]) -> list[tuple[int, dict]]:
+def child_media_nodes(node: Mapping[str, Any]) -> list[tuple[int, dict]]:
     for children_key in ("childPosts", "carousel_media"):
         children = node.get(children_key)
         if isinstance(children, list):

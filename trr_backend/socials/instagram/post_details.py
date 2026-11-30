@@ -238,7 +238,7 @@ def unknown_fields(node: Mapping, source: str) -> dict:
     return review
 
 
-def _asset_links(node: Mapping, post: InstagramPost) -> list[dict]:
+def _asset_links(node: Mapping[str, Any], post: InstagramPost) -> list[dict]:
     assets = []
     seen = set()
 
@@ -296,7 +296,7 @@ def _asset_links(node: Mapping, post: InstagramPost) -> list[dict]:
 
 def build_post_details(post: InstagramPost, *, observed_at: datetime | str) -> dict:
     node = post.raw_data
-    details = {name: _group(node, *paths) for name, paths in _GROUPS.items()}
+    details: dict[str, Any] = {name: _group(node, *paths) for name, paths in _GROUPS.items()}
     details["caption"] = _known({key: value for key, value in asdict(post.caption).items() if key != "raw"})
     details["people"] = _known(
         {

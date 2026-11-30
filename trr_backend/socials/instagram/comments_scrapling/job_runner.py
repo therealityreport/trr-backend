@@ -4276,7 +4276,7 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
             raw_cookies=session.auth_session.cookies,
             browser_account_id=None if include_post_details else session.browser_account_id,
             proxy_config=proxy_config,
-            **({"public_only": True} if include_post_details else {}),
+            public_only=include_post_details,
         )
         heartbeat_task = asyncio.create_task(
             _maintain_comments_job_heartbeat(

@@ -21,6 +21,8 @@ def _mock_guest(monkeypatch: pytest.MonkeyPatch, response: SimpleNamespace) -> l
     urls: list[str] = []
 
     class Session:
+        discard_cookies = False
+
         def __enter__(self):
             return self
 

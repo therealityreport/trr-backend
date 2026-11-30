@@ -249,7 +249,10 @@ def upsert_post_payloads(payloads: Sequence[Mapping[str, Any]], *, conn: Any) ->
             cur.execute(
                 "select post_details from social.instagram_post_payloads where post_id=%s for update", (row["post_id"],)
             )
-            previous = cur.fetchone()["post_details"] or {}
+            existing = cur.fetchone()
+            if existing is None:
+                raise RuntimeError("Instagram post payload is missing after upsert")
+            previous = existing["post_details"] or {}
             cur.execute(
                 "update social.instagram_post_payloads set post_details=%s where post_id=%s",
                 (_json(merge_post_details(previous, details)), row["post_id"]),
