@@ -12,7 +12,7 @@ import math
 import re
 import time
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -31,7 +31,16 @@ from trr_backend.ingestion.authenticated_relay_contract import (
 from trr_backend.ingestion.callable_attributes import with_attributes
 from trr_backend.ingestion.canonical import normalize_comment_source, write_comments
 from trr_backend.ingestion.comment_checkpoints import compact_page_checkpoint, page_progress_matches
-from trr_backend.ingestion.domain import Conflict, Failure, LostOwnership, Outcome, Stage, stable_json, utc_timestamp
+from trr_backend.ingestion.domain import (
+    Conflict,
+    Failure,
+    LostOwnership,
+    Outcome,
+    RunIntent,
+    Stage,
+    stable_json,
+    utc_timestamp,
+)
 from trr_backend.ingestion.evidence import Evidence
 from trr_backend.ingestion.persistence import Store
 from trr_backend.socials.instagram.post_normalizer import InstagramComment
@@ -360,12 +369,24 @@ def _native_reply_count(source: Mapping[str, Any], *, strict: bool) -> int | Non
     return max((value for value in values if _count(value) is not None), default=None)
 
 
-def _node(source: Any, parent: str | None = None, *, strict_counts: bool = False) -> dict[str, Any]:
+def _node(
+    source: Any, parent: str | None = None, *, strict_counts: bool = False, relay_shortcode: str | None = None
+) -> dict[str, Any]:
     if not isinstance(source, dict):
         raise CommentSourceError("Comment node is not an object")
-    if source.get("source_snapshot_type", "full_comments_scrape") != "full_comments_scrape":
-        raise CommentSourceError("Comment samples cannot become full-comments observations")
     result = dict(source)
+    source_type = source.get("source_snapshot_type", "full_comments_scrape")
+    if relay_shortcode is not None:
+        from trr_backend.socials.instagram.comments_scrapling.fetcher import _RELAY_COAUTHOR_SOURCE_SNAPSHOT_TYPE
+
+        if source_type != _RELAY_COAUTHOR_SOURCE_SNAPSHOT_TYPE or source.get("post_shortcode") != relay_shortcode:
+            raise CommentSourceError("Full public Relay comments must identify the selected post and transport")
+        cursor = source.get("cursor_payload") or {}
+        if not isinstance(cursor, dict):
+            raise CommentSourceError("Public Relay comment cursor provenance is malformed")
+        result["cursor_payload"] = {**cursor, "source_snapshot_type": source_type}
+    elif source_type != "full_comments_scrape":
+        raise CommentSourceError("Comment samples cannot become full-comments observations")
     reply_count = _native_reply_count(source, strict=strict_counts)
     if reply_count is not None:
         # Normalize only this extraction view. Retained evidence and the other
@@ -394,7 +415,9 @@ def _node(source: Any, parent: str | None = None, *, strict_counts: bool = False
         children = [edge["node"] for edge in edges]
     if not isinstance(children, list):
         raise CommentSourceError("Native reply list is malformed")
-    result["replies"] = [_node(child, str(identity), strict_counts=strict_counts) for child in children]
+    result["replies"] = [
+        _node(child, str(identity), strict_counts=strict_counts, relay_shortcode=relay_shortcode) for child in children
+    ]
     # The supported native Instagram reply topology is one parent level. An
     # explicit reply endpoint/embedded child node is a leaf unless source
     # content itself supplies another child count or connection.
@@ -409,6 +432,16 @@ def _node(source: Any, parent: str | None = None, *, strict_counts: bool = False
     result.pop("child_comments", None)
     result["source_snapshot_type"] = "full_comments_scrape"
     return result
+
+
+def public_relay_comment_write_inputs(
+    payloads: Iterable[dict[str, Any]], *, shortcode: str
+) -> tuple[tuple[InstagramComment, ...], tuple[dict[str, Any], ...]]:
+    """Prepare selected public Relay DTOs for the canonical full comment writer."""
+    if not shortcode:
+        raise CommentSourceError("Public Relay comment writes require a selected post")
+    sources = tuple(_node(payload, strict_counts=True, relay_shortcode=shortcode) for payload in payloads)
+    return tuple(normalize_comment_source(source) for source in sources), sources
 
 
 def parse_comment_evidence(
@@ -874,6 +907,52 @@ class CommentActivity:
         def observe(kind: str, payload: Mapping[str, Any]) -> None:
             from trr_backend.socials.instagram.comments_scrapling.reply_http import response_observed_at
 
+            if kind == "public_post_counts":
+                from trr_backend.socials.instagram.comment_counts import observations_from_raw
+                from trr_backend.socials.instagram.comments_scrapling.facebook_observation import (
+                    persist_public_post_count_observations,
+                )
+                from trr_backend.socials.instagram.permalink_metadata import _shortcode_to_media_id
+
+                if (
+                    payload.get("shortcode") != target_key
+                    or payload.get("pk") != _shortcode_to_media_id(target_key)
+                    or payload.keys()
+                    - {
+                        "shortcode",
+                        "pk",
+                        "comment_count",
+                        "commentsCount",
+                        "edge_media_to_comment",
+                        "fb_comment_count",
+                        "fbCommentCount",
+                    }
+                ):
+                    raise CommentSourceError("Public permalink count evidence does not match the comments target")
+                evidence = Evidence.capture(
+                    source_identity=f"instagram:comments:{target_key}:{kind}",
+                    captured_at=response_observed_at.get() or self.clock(),
+                    parser_version="instagram-public-post-counts-v1",
+                    payload=dict(payload),
+                )
+                counts = observations_from_raw(
+                    evidence.read(pinned=True),
+                    observed_at=evidence.captured_at,
+                    source_surface="instagram_post_details",
+                )
+                observed = {key: value for key, value in counts.items() if value["value"] is not None}
+                if not observed:
+                    raise CommentSourceError("Public permalink count evidence has no observed counters")
+                with self._observation_transaction(
+                    owned, evidence, current_checkpoint, checkpoint_hash, require_selected_post=True
+                ) as transaction:
+                    persist_public_post_count_observations(
+                        transaction.connection, post_id=post_id, observations=observed
+                    )
+                if (reported := counts["post_reported_count"]["value"]) is not None:
+                    state["expected"] = reported
+                return
+
             if kind not in {"comments_api", "graphql_comments", "graphql_replies", "graphql_preview"}:
                 raise CommentSourceError("Unsupported source comment page kind")
             retained_payload = dict(payload)
@@ -1123,10 +1202,13 @@ class CommentActivity:
             # cannot prove that unseen saved comments disappeared. Only count
             # parity may reconcile missing rows, using the original scan cutoff.
             if settlement["count_gap"] == 0 and not recovery.get("preserve_saved_rows"):
+                from trr_backend.socials.instagram.comment_counts import comment_source_snapshot_type_sql
+
                 with conn.cursor() as cur:
                     cur.execute(
-                        """update social.instagram_comments set is_missing=true,missing_at=%s
+                        f"""update social.instagram_comments as c set is_missing=true,missing_at=%s
                         where post_id=%s and not (comment_id=any(%s)) and scraped_at<=%s
+                        and {comment_source_snapshot_type_sql("c")} <> 'listing_inline_sample'
                         and not is_missing""",
                         (evidence.captured_at, post_id, list(state["observed"]), scan_cutoff),
                     )
@@ -1256,7 +1338,7 @@ class CommentActivity:
         return target
 
     @contextmanager
-    def _observation_transaction(self, owned, evidence, checkpoint, checkpoint_hash):
+    def _observation_transaction(self, owned, evidence, checkpoint, checkpoint_hash, *, require_selected_post=False):
         """One fence and commit for evidence/page; failed parsing/writes retain evidence.
 
         The savepoint starts after immutable source retention. On a failed page,
@@ -1270,6 +1352,13 @@ class CommentActivity:
             run = self.store._execution_run(cur, owned["run_id"], owned["account"], shared_fence=True)
             if run["generation"] != owned["generation"] or run["state"] not in {"queued", "running"}:
                 raise LostOwnership("Comment observation belongs to a superseded execution")
+            if require_selected_post:
+                intent = RunIntent.from_payload(run["intent"])
+                if (
+                    Stage.DETAILS not in intent.selected_tasks
+                    or intent.effective_source_profile.access_mode != "public"
+                ):
+                    raise CommentSourceError("Public permalink counters require a selected public Post Details stage")
             target = self._lock_checkpoint(cur, owned, checkpoint, checkpoint_hash)
             evidence_id = self.store._insert_evidence(
                 cur,

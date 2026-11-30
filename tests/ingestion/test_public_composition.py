@@ -71,7 +71,9 @@ def test_frozen_adapter_routing_ignores_worker_environment(monkeypatch, mode):
         else ["ScraplingListingSource", "DetailSource", "ScraplingCommentSource"]
     )
     assert credentials == ([] if mode == "public" else ["bravotv"] * 3)
-    assert captures[-1][1]["expected_count"] == 7
+    assert captures[-1][1]["expected_count"] == (None if mode == "public" else 7)
+    if mode == "public":
+        assert captures[-1][1]["observe_selected_post"] is True
 
 
 def test_ordered_public_factory_uses_only_explicit_frozen_profile_and_same_gate(monkeypatch):

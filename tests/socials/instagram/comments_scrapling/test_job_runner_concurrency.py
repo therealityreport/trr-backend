@@ -448,3 +448,111 @@ def test_comments_concurrency_overlaps_fetches_and_serializes_progress(
     scraped_posts = [call["scraped_posts"] for call in progress_calls]
     assert scraped_posts == sorted(scraped_posts)
     assert scraped_posts[-3:] == [1, 2, 3]
+
+
+def test_single_post_saves_post_observations_in_comment_transaction(monkeypatch: pytest.MonkeyPatch) -> None:
+    from trr_backend.repositories import social_season_analytics as repo
+    from trr_backend.socials.instagram.comments_scrapling import facebook_observation
+    from trr_backend.socials.instagram.comments_scrapling import job_runner as jr
+
+    events: list[str] = []
+    fetcher = _OverlapFetcher(events, [], delay_seconds=0)
+    _patch_runner(monkeypatch, jr, repo, fetcher=fetcher, finish_calls=[], progress_calls=[], events=events)
+    original = fetcher.fetch_comments_for_shortcode
+    observed = datetime(2026, 11, 29, tzinfo=UTC)
+    plays = {"value": 44808, "source": "public_reels_grid.play_count", "observed_at": observed.isoformat()}
+
+    async def fetch(shortcode: str, **kwargs: Any) -> InstagramCommentsFetchResult:
+        assert kwargs["observe_facebook_count"] is True
+        assert kwargs["observe_post_metrics"] is True
+        result = await original(shortcode, **kwargs)
+        result.facebook_observation = (4, "facebook_comments_notice", observed)
+        result.post_metrics = {"video_play_count": plays}
+        return result
+
+    def save(conn: Any, *, post_id: str, value: int, source_field: str, observed_at: datetime) -> None:
+        assert post_id == "post-A"
+        assert (value, source_field, observed_at) == (4, "facebook_comments_notice", observed)
+        assert hasattr(conn, "commit")
+        events.append("facebook-observation")
+
+    def save_post_metrics(conn: Any, *, post_id: str, observations: Any) -> None:
+        assert post_id == "post-A" and observations == {"video_play_count": plays}
+        assert hasattr(conn, "commit")
+        events.append("post-metrics")
+
+    monkeypatch.setattr(fetcher, "fetch_comments_for_shortcode", fetch)
+    monkeypatch.setattr(facebook_observation, "persist_facebook_comment_observation", save)
+    monkeypatch.setattr(jr, "persist_public_post_metrics", save_post_metrics)
+    monkeypatch.setattr(jr, "_comments_run_has_due_jobs", lambda _run_id: False)
+    _run_job(jr, repo, ["A"], mode="single_post", instagram_scrape_mode="public_first", max_comments_per_post=80)
+    assert events.index("persist:A") < events.index("facebook-observation") < events.index("post-metrics")
+    assert events.index("post-metrics") < events.index("commit")
+
+
+def test_selected_public_details_use_owning_comment_job_claim_and_transaction(monkeypatch: pytest.MonkeyPatch) -> None:
+    from trr_backend.ingestion import canonical
+    from trr_backend.repositories import social_season_analytics as repo
+    from trr_backend.socials.instagram.comments_scrapling import job_runner as jr
+
+    events: list[str] = []
+    fetcher = _OverlapFetcher(events, [], delay_seconds=0)
+    _patch_runner(monkeypatch, jr, repo, fetcher=fetcher, finish_calls=[], progress_calls=[], events=events)
+    original = fetcher.fetch_comments_for_shortcode
+    original_persist = jr.persist_instagram_comments_for_post
+    observed = datetime(2026, 11, 29, tzinfo=UTC)
+    connections: list[Any] = []
+
+    @contextmanager
+    def claim_scope(job_id: str, *, claim_token: str, worker_id: str):
+        assert (job_id, claim_token, worker_id) == ("job-1", "acquired-token", "worker-1")
+        events.append("claim")
+        yield True
+        events.append("claim-commit")
+
+    async def fetch(shortcode: str, **kwargs: Any) -> InstagramCommentsFetchResult:
+        assert kwargs["include_post_details"] is True
+        assert kwargs["verify_public_pagination"] is True
+        result = await original(shortcode, **kwargs)
+        result.post_details = {
+            "code": shortcode,
+            "pk": "10",
+            "user": {"username": "creator"},
+            "comment_count": 1,
+            "caption": {"text": "Native post"},
+            "sessionid": "fixture-only-value",
+        }
+        result.post_details_observed_at = observed
+        return result
+
+    def write_post(conn: Any, **kwargs: Any) -> dict[str, str]:
+        assert kwargs["run_id"] == "run-1"
+        assert kwargs["observed_at"] == observed
+        assert kwargs["normalized"].shortcode == "A"
+        source = kwargs["source_payload"]
+        assert "sessionid" not in source
+        assert source["comment_count_observations"]["post_reported_count"]["value"] == 1
+        connections.append(conn)
+        events.append("persist-details")
+        return {"post_id": "post-A"}
+
+    def write_comments(**kwargs: Any) -> PersistedInstagramComments:
+        assert kwargs["conn"] is connections[0]
+        return original_persist(**kwargs)
+
+    monkeypatch.setattr(fetcher, "fetch_comments_for_shortcode", fetch)
+    monkeypatch.setattr(jr.lifecycle, "job_claim_write_scope", claim_scope)
+    monkeypatch.setattr(jr, "persist_instagram_comments_for_post", write_comments)
+    monkeypatch.setattr(canonical, "write_post", write_post)
+    monkeypatch.setattr(jr, "_comments_run_has_due_jobs", lambda _run_id: False)
+    _run_job(
+        jr,
+        repo,
+        ["A"],
+        mode="single_post",
+        instagram_scrape_mode="public_first",
+        max_comments_per_post=80,
+        comments_include_post_details=True,
+    )
+    assert events.index("claim") < events.index("persist-details") < events.index("persist:A")
+    assert events.index("persist:A") < events.index("claim-commit")

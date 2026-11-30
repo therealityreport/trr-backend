@@ -24,6 +24,8 @@ from trr_backend.ingestion.canonical import (
     write_post,
 )
 from trr_backend.ingestion.evidence import Evidence
+from trr_backend.socials.instagram.comment_metric_observations import SOURCE_COUNTS
+from trr_backend.socials.instagram.comments_scrapling.post_metrics import POST_METRICS_KEY, persist_public_post_metrics
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures/ingestion"
 CAPTURE = json.loads((FIXTURES / "canonical_capture.json").read_text())
@@ -171,6 +173,71 @@ def test_scraper_dto_and_native_comment_characterization():
     assert (native.comment_id, native.username, native.likes, native.reply_count) == ("native1", "native", 8, 3)
 
 
+def test_canonical_comments_keep_count_evidence_on_sparse_updates(database):
+    with database() as conn:
+        ids = post(conn, source={**CAPTURE["post"], "shortcode": "CommentCountEvidence"})
+        run_id = str(uuid4())
+        with conn.cursor() as cur:
+            cur.execute("insert into social.scrape_runs values (%s)", [run_id])
+        identity = {"pk": "comment-counts", "text": "A comment", "user": {"pk": "user1", "username": "commenter"}}
+        for index, (fields, expected) in enumerate(
+            [
+                ({"comment_like_count": 8, "child_comment_count": 2}, {"likes": 8, "reply_count": 2}),
+                ({"comment_like_count": None, "child_comment_count": None}, {"likes": 8, "reply_count": 2}),
+                ({"comment_like_count": 0, "reply_count": 0}, {"likes": 0, "reply_count": 0}),
+                ({"childCommentCount": 1}, {"likes": 0, "reply_count": 1}),
+            ]
+        ):
+            source = {**identity, **fields}
+            write_comments(
+                conn,
+                run_id=run_id,
+                account="fixture_account",
+                observed_at=OBSERVED + timedelta(minutes=index),
+                post_id=ids["post_id"],
+                comments=[normalize_comment_source(source)],
+                source_payloads=[source],
+            )
+            row = load(conn, "instagram_comments", post_id=ids["post_id"], comment_id=identity["pk"])
+            assert row["raw_data"][SOURCE_COUNTS] == expected
+            assert (row["likes"], row["reply_count"]) == (expected["likes"], expected["reply_count"])
+            assert row["child_comment_count"] == expected["reply_count"]
+
+
+def test_public_post_metric_save_preserves_newer_observations_and_explicit_zero(database):
+    with database() as conn:
+        ids = post(conn, source={**CAPTURE["post"], "shortcode": "PublicPostMetricEvidence"})
+        post_id = ids["post_id"]
+        newer = (OBSERVED + timedelta(minutes=1)).isoformat()
+        persist_public_post_metrics(
+            conn,
+            post_id=post_id,
+            observations={
+                "video_play_count": {"value": 44808, "source": "public_reels_grid.play_count", "observed_at": newer},
+                "media_repost_count": {
+                    "value": 4,
+                    "source": "public_post_document.media_repost_count",
+                    "observed_at": newer,
+                },
+                "share_count": {"value": 0, "source": "public_post_document.share_count", "observed_at": newer},
+            },
+        )
+        persist_public_post_metrics(
+            conn,
+            post_id=post_id,
+            observations={
+                "video_play_count": {
+                    "value": 44740,
+                    "source": "public_reels_grid.play_count",
+                    "observed_at": OBSERVED.isoformat(),
+                },
+            },
+        )
+        row = load(conn, "instagram_posts", id=post_id)
+        assert row["video_play_count"] == 44808 and row["media_repost_count"] == 4
+        assert row["raw_data"][POST_METRICS_KEY]["share_count"]["value"] == 0
+
+
 def test_native_count_observations_reconcile_all_post_models_without_changing_unknowns(database):
     from trr_backend.socials.instagram.comment_counts import detail_observation_metadata
 
@@ -282,7 +349,7 @@ def test_post_all_models_metadata_and_original_observation(database):
             canonical["comment_count"],
             canonical["share_count"],
             canonical["view_count"],
-        ) == (12, 4, 6, 101)
+        ) == (12, 4, 0, 101)  # The source reported six reposts and no share count.
         assert canonical["last_scraped_at"] == OBSERVED
         assert load(conn, "social_post_legacy_refs", legacy_table="instagram_posts", legacy_pk=ids["post_id"])
         assert load(
@@ -1138,3 +1205,136 @@ def test_comment_assignment_columns_match_migrations(assignment):
             source_payloads=[],
             assignment=assignment,
         )
+
+
+def test_post_detail_observations_are_independent_and_private(database):
+    node = {
+        "shortCode": "CrosspostFixture",
+        "id": "3706348645359165044",
+        "ownerUsername": "fixture_account",
+        "type": "Video",
+        "videoViewCount": 528654,
+        "videoPlayCount": 2412253,
+        "igPlayCount": 920,
+        "media_repost_count": 6,
+        "reshareCount": 2,
+        "fbLikeCount": 300,
+        "fbPlayCount": 1500,
+        "fb_comment_count": 0,
+        "commentsCount": 187,
+        "user": {"is_unpublished": False},
+        "commenting_disabled_for_viewer": None,
+        "if_is_crawler": None,
+        "related_topic_pills": [{"topic_id": "8024", "topic_name": "Nature"}],
+        "mystery_setting": True,
+        "latestComments": [{"id": "10", "text": "preview", "likesCount": 0}],
+    }
+    with database() as conn:
+        ids = post(conn, source=node)
+        initial = load(conn, "instagram_post_payloads", post_id=ids["post_id"])
+        details = initial["post_details"]
+        assert details["source_flags"] == {
+            "user.is_unpublished": False,
+            "commenting_disabled_for_viewer": None,
+            "if_is_crawler": None,
+        }
+        assert details["unknowns"]["mystery_setting"]["example"] is True
+        assert details["topics"]["related_topic_pills"][0]["topic_id"] == "8024"
+        assert "if_is_crawler" not in initial["raw_data"]
+        assert not load(conn, "instagram_comments", post_id=ids["post_id"])
+        assert details["previews"]["comments"][0]["comment_id"] == "10"
+        refreshed = {
+            "shortCode": node["shortCode"],
+            "id": node["id"],
+            "ownerUsername": "fixture_account",
+            "videoPlayCount": 30,
+            "videoViewCount": 0,
+            "fbLikeCount": 0,
+        }
+        post(conn, source=refreshed, observed=OBSERVED + timedelta(hours=1))
+        row = load(conn, "instagram_posts", id=ids["post_id"])
+        assert (
+            row["views"],
+            row["video_play_count"],
+            row["fb_like_count"],
+            row["fb_play_count"],
+            row["fb_comment_count"],
+        ) == (0, 30, 0, 1500, 0)
+        saved = load(conn, "instagram_post_payloads", post_id=ids["post_id"])["post_details"]["metrics"]
+        assert saved["fb_play_count"] == {"value": 1500, "source": "fbPlayCount", "observed_at": OBSERVED.isoformat()}
+        assert saved["ig_play_count"]["value"] == 920
+        assert saved["share_count"]["value"] == 2 and saved["media_repost_count"]["value"] == 6
+        assert load(conn, "instagram_account_catalog_posts", id=ids["catalog_post_id"])["shares"] == 2
+
+
+def test_guest_source_flags_counts_and_reviewed_playback_fields_round_trip():
+    from trr_backend.ingestion.evidence import Evidence
+    from trr_backend.socials.instagram.post_details import build_post_details
+
+    raw = {
+        "id": "12345678",
+        "shortCode": "PublicFixture",
+        "ownerUsername": "owner",
+        "type": "Video",
+        "likesCount": 0,
+        "videoPlayCount": 0,
+        "share_count": 12,
+        "likeAndViewCountsDisabled": True,
+        "share_count_disabled": True,
+        "display_uri": "https://scontent.cdninstagram.com/cover.jpg?_nc_ct=7&_nc_map=1&access_token=remove",
+        "is_dash_eligible": 1,
+        "number_of_qualities": 2,
+        "user": {"profile_image_uri": "https://scontent.cdninstagram.com/profile.jpg?access_token=remove"},
+        "image_versions2": {
+            "additional_candidates": {
+                "first_frame": {
+                    "url": "https://scontent.cdninstagram.com/frame.jpg?access_token=remove",
+                    "width": 720,
+                    "height": 1280,
+                }
+            }
+        },
+        "seo_canonical_url": None,
+        "seo_original_audio": None,
+        "facebook_crosspost": {"plays_count": 0, "access_token": "remove"},
+        "mystery": {"flag": True},
+    }
+    capture = Evidence.capture(
+        source_identity="instagram:post:PublicFixture",
+        captured_at=OBSERVED,
+        parser_version="instagram-ingestion-v1",
+        payload=raw,
+    )
+    retained = capture.read(pinned=True)
+    details = build_post_details(normalize_post_source(retained, account="owner"), observed_at=OBSERVED)
+    assert set(details["metrics"]) == {"fb_play_count"}
+    assert details["metrics"]["fb_play_count"]["value"] == 0
+    assert "remove" not in str(retained)
+    assert details["media"]["display_uri"].endswith("?_nc_ct=7&_nc_map=1")
+    assert (details["media"]["is_dash_eligible"], details["media"]["number_of_qualities"]) == (1, 2)
+    assert details["source"]["seo_canonical_url"] is None and details["music"]["seo_original_audio"] is None
+    assert details["people"]["user.profile_image_uri"] == "https://scontent.cdninstagram.com/profile.jpg"
+    assert details["people"]["owner"]["profile_pic_url"] == details["people"]["user.profile_image_uri"]
+    frame = details["media"]["image_versions2.additional_candidates"]["first_frame"]
+    assert frame["width"] == 720
+    assert any(asset["url"] == frame["url"] for asset in details["assets"])
+    assert set(details["unknowns"]) == {"mystery"}
+
+
+def test_admin_uses_value_and_source_time_from_latest_observation():
+    from trr_backend.socials.read_models.account_profile.instagram_catalog_detail import (
+        catalog_detail_metrics,
+        catalog_metric_observations,
+    )
+
+    earlier = {"value": 5, "source": "videoPlayCount", "observed_at": "2026-11-01T10:00:00Z"}
+    newer = {"value": 17, "source": "public_reels_grid.play_count", "observed_at": "2026-11-01T04:00:00-08:00"}
+    raw = {
+        "instagram_public_post_metrics": {"video_play_count": newer},
+        "comments_count_hidden": True,
+        "comment_count": 42,
+    }
+    observations = catalog_metric_observations({"metrics": {"video_play_count": earlier}}, raw, {}, {})
+    saved, _ = catalog_detail_metrics({}, raw, {"metrics": observations}, {})
+    assert observations == {"video_play_count": newer}
+    assert saved["video_play_count"] == 17 and saved["comments_count"] is None

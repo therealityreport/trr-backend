@@ -8,7 +8,7 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from datetime import timedelta
 from types import SimpleNamespace
@@ -17,6 +17,8 @@ from typing import Any, cast
 from psycopg2 import errors as psycopg_errors
 
 from trr_backend.db import pg
+from trr_backend.socials.instagram.comment_counts import comment_source_snapshot_type_sql
+from trr_backend.socials.instagram.comment_metric_observations import retained_comment_count
 from trr_backend.socials.instagram.comments_scrapling.audit_checkpoints import (
     AUDIT_CURSOR_REPLY_CHECKPOINT_MAX_ITEMS as _AUDIT_CURSOR_REPLY_CHECKPOINT_MAX_ITEMS,
 )
@@ -33,6 +35,7 @@ from trr_backend.socials.instagram.comments_scrapling.counts import (
 )
 from trr_backend.socials.instagram.comments_scrapling.fetcher import (
     BROWSER_SESSION_INVALIDATED_REASON,
+    PUBLIC_BLOCK_SIGNAL_LOGIN_REQUIRED,
     InstagramCommentsFetchResult,
     InstagramCommentsScraplingFetcher,
     InstagramCommentsWarmupError,
@@ -42,6 +45,7 @@ from trr_backend.socials.instagram.comments_scrapling.persistence import (
     PersistedInstagramComments,
     persist_instagram_comments_for_post,
 )
+from trr_backend.socials.instagram.comments_scrapling.post_metrics import persist_public_post_metrics
 from trr_backend.socials.instagram.comments_scrapling.proxy import select_comments_proxy
 from trr_backend.socials.instagram.comments_scrapling.public_mode import (
     PUBLIC_COMMENTS_SCRAPE_MODE,
@@ -1055,6 +1059,61 @@ def _fetch_result_public_comments_metadata(result: Any) -> dict[str, Any]:
     return dict(public_comments) if isinstance(public_comments, dict) else {}
 
 
+def _persist_selected_public_details(
+    conn: Any, *, result: Any, run_id: str, account: str, shortcode: str
+) -> str | None:
+    source = getattr(result, "post_details", None)
+    observed_at = getattr(result, "post_details_observed_at", None)
+    if source is None or observed_at is None:
+        return None
+    from trr_backend.ingestion import canonical
+    from trr_backend.ingestion.application import validate_detail
+    from trr_backend.ingestion.domain import Stage
+    from trr_backend.ingestion.evidence import Evidence
+    from trr_backend.ingestion.providers import PARSER_VERSION, InvalidSourceError, parse_evidence
+    from trr_backend.socials.instagram.comment_counts import detail_observation_metadata
+
+    evidence = Evidence.capture(
+        source_identity=f"instagram:post:{shortcode}",
+        captured_at=observed_at,
+        parser_version=PARSER_VERSION,
+        payload=source,
+    )
+    parsed = parse_evidence(evidence, account=account, stage=Stage.DETAILS, target_key=shortcode, pinned=True)
+    assert parsed.post is not None
+    payload = dict(parsed.source_payload)
+    try:
+        payload["detail_snapshot"] = validate_detail(parsed)
+    except InvalidSourceError:
+        # The exact selected payload can still update observed fields when
+        # Instagram omits part of the Post Details validation snapshot.
+        pass
+    payload.update(detail_observation_metadata(parsed.post.raw_data, observed_at=parsed.observed_at))
+    receipt = canonical.write_post(
+        conn,
+        run_id=run_id,
+        account=account,
+        observed_at=parsed.observed_at,
+        normalized=parsed.post,
+        source_payload=payload,
+    )
+    return receipt["post_id"]
+
+
+def _persist_public_post_observations(conn: Any, *, post_id: str, result: Any) -> None:
+    facebook = getattr(result, "facebook_observation", None)
+    if facebook is not None:
+        from .facebook_observation import persist_facebook_comment_observation
+
+        value, source_field, observed_at = facebook
+        persist_facebook_comment_observation(
+            conn, post_id=post_id, value=value, source_field=source_field, observed_at=observed_at
+        )
+    post_metrics = getattr(result, "post_metrics", None)
+    if post_metrics:
+        persist_public_post_metrics(conn, post_id=post_id, observations=post_metrics)
+
+
 def _config_env_truthy(value: Any, env_name: str, *, default: bool = True) -> bool:
     raw = value
     if raw is None:
@@ -1509,7 +1568,7 @@ def _load_public_replay_guard_rows(
     if not requested:
         return {}
     rows = pg.fetch_all(
-        """
+        f"""
         with requested as (
           select
             nullif(shortcode, '')::text as shortcode,
@@ -1521,7 +1580,10 @@ def _load_public_replay_guard_rows(
           select
             r.shortcode,
             p.id::text as post_id,
-            count(c.id) filter (where coalesce(c.is_missing, false) = false)::bigint as saved_comment_count
+            count(c.id) filter (
+              where coalesce(c.is_missing, false) = false
+                and {comment_source_snapshot_type_sql("c")} <> 'listing_inline_sample'
+            )::bigint as saved_comment_count
           from requested r
           join social.instagram_posts p
             on p.shortcode = r.shortcode
@@ -1666,7 +1728,7 @@ def _load_persisted_replies_by_parent(
     if not normalized_shortcode:
         return {}
     rows = pg.fetch_all(
-        """
+        f"""
         select
           reply.parent_comment_external_id::text as parent_comment_external_id,
           reply.comment_id::text as comment_id,
@@ -1696,6 +1758,7 @@ def _load_persisted_replies_by_parent(
         where post.shortcode = %s
           and coalesce(reply.is_reply, false) = true
           and coalesce(reply.is_missing, false) = false
+          and {comment_source_snapshot_type_sql("reply")} <> 'listing_inline_sample'
           and reply.deleted_at is null
           and nullif(reply.comment_id, '') is not null
           and nullif(reply.parent_comment_external_id, '') is not null
@@ -1717,10 +1780,10 @@ def _load_persisted_replies_by_parent(
             user_id=str(row.get("user_id") or ""),
             created_at=created_at,
             date_time=date_time,
-            likes=int(row.get("likes") or 0),
+            likes=retained_comment_count(row, "likes"),
             is_reply=True,
             parent_comment_id=parent_id,
-            reply_count=int(row.get("reply_count") or 0),
+            reply_count=retained_comment_count(row, "reply_count"),
             reply_depth=max(1, int(row.get("reply_depth") or 1)),
             media_urls=_json_list(row.get("media_urls")),
             hosted_media_urls=_json_list(row.get("hosted_media_urls")),
@@ -1759,7 +1822,7 @@ def _load_persisted_top_level_comments_for_reply_retry(
     if not normalized_shortcode:
         return []
     rows = pg.fetch_all(
-        """
+        f"""
         select
           top.comment_id::text as comment_id,
           coalesce(top.text, '')::text as text,
@@ -1792,6 +1855,7 @@ def _load_persisted_top_level_comments_for_reply_retry(
             and reply.parent_comment_external_id = top.comment_id
             and coalesce(reply.is_reply, false) = true
             and coalesce(reply.is_missing, false) = false
+            and {comment_source_snapshot_type_sql("reply")} <> 'listing_inline_sample'
             and reply.deleted_at is null
             and nullif(reply.comment_id, '') is not null
         ) reply_counts on true
@@ -1799,6 +1863,7 @@ def _load_persisted_top_level_comments_for_reply_retry(
           and coalesce(top.is_reply, false) = false
           and top.parent_comment_external_id is null
           and coalesce(top.is_missing, false) = false
+          and {comment_source_snapshot_type_sql("top")} <> 'listing_inline_sample'
           and top.deleted_at is null
           and nullif(top.comment_id, '') is not null
           and coalesce(top.reply_count, 0) > coalesce(reply_counts.saved_reply_count, 0)
@@ -1823,10 +1888,10 @@ def _load_persisted_top_level_comments_for_reply_retry(
                 user_id=str(row.get("user_id") or ""),
                 created_at=created_at,
                 date_time=date_time,
-                likes=int(row.get("likes") or 0),
+                likes=retained_comment_count(row, "likes"),
                 is_reply=False,
                 parent_comment_id=None,
-                reply_count=int(row.get("reply_count") or 0),
+                reply_count=retained_comment_count(row, "reply_count"),
                 reply_depth=0,
                 media_urls=_json_list(row.get("media_urls")),
                 hosted_media_urls=_json_list(row.get("hosted_media_urls")),
@@ -3399,11 +3464,20 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
     comments_load_strategy = normalize_comments_load_strategy(
         comments_load_strategy_for_mode(config.get("comments_load_strategy"), public_mode=public_comments_mode)
     )
+    include_post_details = _config_truthy(config.get("comments_include_post_details"))
+    if include_post_details and (
+        not public_comments_mode or mode != "single_post" or len(target_source_ids) != 1 or not (job_id and run_id)
+    ):
+        raise CommentsScraplingRuntimeError(
+            "Combined Instagram post details and comments require one public target and its owning run.",
+            error_code="instagram_combined_post_details_invalid_job",
+            retryable=False,
+        )
     verify_public_pagination = (
         public_comments_mode
         and mode == "single_post"
         and len(target_source_ids) == 1
-        and max_comments_per_post > 0
+        and (max_comments_per_post > 0 or include_post_details)
         and comments_load_strategy == "public_relay"
     )
     single_session_load_all = comments_load_strategy == "single_session_load_all"
@@ -3882,6 +3956,24 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
                     }
                     has_genuine_block = bool(unresolved_genuine_block_signals)
                     attempts_remaining = attempt_count < max_attempts
+                    if (
+                        verify_public_pagination
+                        and comments_fetched == 0
+                        and PUBLIC_BLOCK_SIGNAL_LOGIN_REQUIRED in unresolved_genuine_block_signals
+                    ):
+                        raise CommentsScraplingRuntimeError(
+                            "Instagram requires sign-in for this public comments request.",
+                            error_code="instagram_comments_public_recovery_pending",
+                            retryable=False,
+                            runtime_metadata={
+                                "incomplete_target_source_ids": retryable_incomplete_targets,
+                                "incomplete_fetch_reasons": retry_fetch_reasons,
+                                "completion_status": "public_comments_public_recovery_pending",
+                                "fallback_policy": "public_recovery_pending",
+                                "auth_fallback_policy": "not_considered",
+                                "public_block_signal_values": [PUBLIC_BLOCK_SIGNAL_LOGIN_REQUIRED],
+                            },
+                        )
                     if not has_genuine_block and attempts_remaining:
                         logger.info(
                             "Instagram public comments soft-incomplete (no genuine block); requeuing shard "
@@ -3950,7 +4042,9 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
                         )
 
                     public_recovery_targets = (
-                        retryable_incomplete_targets if _auto_public_recovery_enabled(config) else []
+                        retryable_incomplete_targets
+                        if not include_post_details and _auto_public_recovery_enabled(config)
+                        else []
                     )
                     public_recovery_result: dict[str, Any] | None = None
                     if public_recovery_targets:
@@ -3988,7 +4082,7 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
                     else:
                         auto_fallback_targets = (
                             []
-                            if _auto_public_recovery_enabled(config)
+                            if include_post_details or _auto_public_recovery_enabled(config)
                             else _select_auto_auth_fallback_targets(
                                 config=config,
                                 retryable_incomplete_targets=retryable_incomplete_targets,
@@ -4122,7 +4216,7 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
             # is no daily/cross-run cap. select_comments_proxy(public_mode=True)
             # returns None unless the flag is set, so this is a no-op when off.
             public_proxy_config = None
-            if public_proxy_enabled():
+            if not include_post_details and public_proxy_enabled():
                 public_shard_key = (
                     f"{account_handle}:public:{comments_shard_index}"
                     if comments_shard_count > 1
@@ -4180,8 +4274,9 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
         fetcher = InstagramCommentsScraplingFetcher(
             cookies=session.cookies,
             raw_cookies=session.auth_session.cookies,
-            browser_account_id=session.browser_account_id,
+            browser_account_id=None if include_post_details else session.browser_account_id,
             proxy_config=proxy_config,
+            **({"public_only": True} if include_post_details else {}),
         )
         heartbeat_task = asyncio.create_task(
             _maintain_comments_job_heartbeat(
@@ -4440,8 +4535,12 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
                     # degraded path so the common-path fetch contract is unchanged.
                     fetch_kwargs["expected_count_unknown"] = True
                 if public_comments_mode and mode == "single_post" and len(target_source_ids) == 1:
+                    fetch_kwargs["observe_facebook_count"] = True
+                    fetch_kwargs["observe_post_metrics"] = True
                     if attempt_count <= 1:
                         fetch_kwargs["use_embedded_reply_proof"] = True
+                if include_post_details:
+                    fetch_kwargs["include_post_details"] = True
                 if verify_public_pagination:
                     fetch_kwargs["verify_public_pagination"] = True
                 target_metadata = target_metadata_by_shortcode.get(shortcode)
@@ -4961,6 +5060,21 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
                     if normalized_result_shortcode not in public_blocked_genuine_target_source_ids:
                         public_blocked_genuine_target_source_ids.append(normalized_result_shortcode)
                 if result.fetch_failed and not result.comments:
+                    if include_post_details and getattr(result, "post_details", None) is not None:
+                        with (
+                            lifecycle.job_claim_write_scope(
+                                job_id, claim_token=claim_token, worker_id=worker_id
+                            ) as current,
+                            pg.db_connection(label="instagram-comments-scrapling-persist") as persist_conn,
+                        ):
+                            if not current:
+                                raise ScraplingJobLeaseLostError("Instagram comments job lost its claim before saving.")
+                            _raise_if_cancelled(job_id=job_id, run_id=run_id, conn=persist_conn)
+                            details_post_id = _persist_selected_public_details(
+                                persist_conn, result=result, run_id=run_id, account=account_handle, shortcode=shortcode
+                            )
+                            if details_post_id:
+                                _persist_public_post_observations(persist_conn, post_id=details_post_id, result=result)
                     normalized_incomplete_shortcode = normalized_result_shortcode
                     normalized_fetch_reason = normalized_result_fetch_reason
                     result_metadata = _fetch_result_diagnostic_metadata(result)
@@ -5218,9 +5332,19 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
                 stored_coverage_terminal_gap = False
                 stored_coverage_auth_blocked_gap = False
                 missing_classified = 0
-                with pg.db_connection(label="instagram-comments-scrapling-persist") as persist_conn:
+                persist_scope = (
+                    lifecycle.job_claim_write_scope(job_id, claim_token=claim_token, worker_id=worker_id)
+                    if include_post_details
+                    else nullcontext(True)
+                )
+                with (
+                    persist_scope as current,
+                    pg.db_connection(label="instagram-comments-scrapling-persist") as persist_conn,
+                ):
                     checkout_finished_at = time.monotonic()
-                    if should_poll_cancellation(index):
+                    if not current:
+                        raise ScraplingJobLeaseLostError("Instagram comments job lost its claim before saving.")
+                    if include_post_details or should_poll_cancellation(index):
                         _raise_if_cancelled(
                             job_id=job_id,
                             run_id=run_id,
@@ -5234,6 +5358,10 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
                         conn=persist_conn,
                     )
                     save_started_at = time.monotonic()
+                    if include_post_details:
+                        _persist_selected_public_details(
+                            persist_conn, result=result, run_id=run_id, account=account_handle, shortcode=shortcode
+                        )
                     persisted = persist_instagram_comments_for_post(
                         account_handle=account_handle,
                         shortcode=shortcode,
@@ -5249,6 +5377,7 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
                         enable_media_followups=_config_truthy(config.get("comments_enable_media_followups")),
                         conn=persist_conn,
                     )
+                    _persist_public_post_observations(persist_conn, post_id=persisted.post_id, result=result)
                     save_finished_at = time.monotonic()
                     stored_coverage_complete = (
                         not verifies_public_pagination
@@ -5332,10 +5461,11 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
                         target_metadata=target_metadata_by_shortcode.get(shortcode) or {},
                     )
                     commit_started_at = time.monotonic()
-                    persist_conn.commit()
-                    commit_finished_at = time.monotonic()
-                    if first_post_persisted_at is None:
-                        first_post_persisted_at = lifecycle.now_utc()
+                    if not include_post_details:
+                        persist_conn.commit()
+                commit_finished_at = time.monotonic()
+                if first_post_persisted_at is None:
+                    first_post_persisted_at = lifecycle.now_utc()
                 saved_once_per_post_target_source_ids.append(shortcode)
                 _raise_if_job_lease_lost(
                     job_id=job_id,
@@ -5461,6 +5591,7 @@ def run_instagram_comments_scrapling_job(job: dict[str, Any], *, worker_id: str 
                         "completion_reason": completion_reason,
                         "reported_comment_count": _extract_reported_comment_count(result),
                         "public_comments": public_comments_metadata or None,
+                        "facebook_panel": (_fetch_result_diagnostic_metadata(result) or {}).get("facebook_panel"),
                         "comments_load_strategy": comments_load_strategy,
                         "comments_session_scope": comments_session_scope,
                         "saved_once_per_post": shortcode in saved_once_per_post_target_source_ids,

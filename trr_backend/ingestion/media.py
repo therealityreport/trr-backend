@@ -36,6 +36,12 @@ from psycopg2.extras import Json, RealDictCursor
 from trr_backend.ingestion.canonical import CanonicalWriteError, OlderObservation
 from trr_backend.ingestion.domain import Failure, LostOwnership, Outcome, Stage, stable_json, utc_timestamp
 from trr_backend.ingestion.evidence import Evidence
+from trr_backend.ingestion.instagram_original_media import (
+    DOCUMENT_LIMIT,
+    OriginalFiles,
+    auxiliary_content_valid,
+    select_auxiliary,
+)
 from trr_backend.ingestion.persistence import Store
 from trr_backend.media.s3_mirror import (
     _media_payload_error,
@@ -243,6 +249,21 @@ def inventory_fingerprint(post: Mapping[str, Any], comments: list[dict]) -> dict
             "version": MEDIA_INVENTORY_VERSION,
             "post": {key: post.get(key) for key in post_columns},
             "source": {key: raw.get(key) for key in raw_columns},
+            **(
+                {"detail_assets": details["assets"]}
+                if (details := (post.get("payload_sidecar") or {}).get("post_details") or {}).get("assets")
+                else {}
+            ),
+            **(
+                {"inline_manifest": inline}
+                if (inline := (details.get("media") or {}).get("video_dash_manifest"))
+                else {}
+            ),
+            **(
+                {"child_manifests": children}
+                if (children := (details.get("media") or {}).get("child_manifests"))
+                else {}
+            ),
             "children": (post.get("payload_sidecar") or {}).get("child_posts_data")
             or post.get("child_posts_data")
             or [],
@@ -382,6 +403,10 @@ class MediaSnapshot:
     inventory_fingerprint: Mapping[str, str] | None = None
     result_inventory_fingerprint: Mapping[str, str] | None = None
     comment_settlement: Mapping[str, Any] = field(default_factory=dict)
+    detail_assets: tuple[dict, ...] = field(default=(), repr=False)
+    inline_manifest: str | None = field(default=None, repr=False)
+    child_manifests: tuple[dict, ...] = field(default=(), repr=False)
+    previous_file_metadata: Mapping[str, Any] = field(default_factory=dict, repr=False)
 
     def storage_keys(self) -> dict[str, str]:
         keys = dict(self.preserved_storage_keys)
@@ -510,6 +535,8 @@ class MediaResult:
     comment_fields: dict[str, dict[str, Any]]
     avatars: tuple[dict[str, Any], ...]
     outcome: Outcome = Outcome.COMMITTED
+    file_metadata: Mapping[str, dict] = field(default_factory=dict, repr=False)
+    required_file_hashes: tuple[str, ...] = ()
 
 
 class MediaStorage:
@@ -572,7 +599,11 @@ class MediaStorage:
         except StorageProcessError:
             raise MediaIncomplete("media_storage_failed") from None
 
-    def _download(self, url: str, *, check: Callable, request: Callable) -> tuple[bytes, str]:
+    def _download(self, url: str, *, check: Callable, request: Callable, role: str | None = None) -> tuple[bytes, str]:
+        limit = min(
+            self.max_bytes,
+            DOCUMENT_LIMIT if role == "manifest" else 2 * 1024 * 1024 if role == "subtitle" else self.max_bytes,
+        )
         current = url
         for attempt in range(self.retries):
             try:
@@ -589,7 +620,7 @@ class MediaStorage:
                         allow_redirects=False,
                         timeout=(min(10, total_timeout), min(60, total_timeout)),
                         stream=True,
-                        max_bytes=self.max_bytes,
+                        max_bytes=limit,
                         total_timeout=total_timeout,
                         body_timeout=min(90, total_timeout),
                     ) as response:
@@ -616,19 +647,23 @@ class MediaStorage:
                             )
                         response.raise_for_status()
                         length = response.headers.get("Content-Length")
-                        if length and int(length) > self.max_bytes:
+                        if length and int(length) > limit:
                             raise MediaIncomplete("asset_too_large")
                         chunks, size = [], 0
                         for chunk in response.iter_content(chunk_size=64 * 1024):
                             getattr(check, "body", check)()
                             size += len(chunk)
-                            if size > self.max_bytes:
+                            if size > limit:
                                 raise MediaIncomplete("asset_too_large")
                             chunks.append(chunk)
                         data = b"".join(chunks)
                         if hashlib.sha256(data).hexdigest() in _SOURCE_PLACEHOLDER_SHA256:
                             raise MediaIncomplete("media_source_placeholder")
                         content_type = str(response.headers.get("Content-Type") or "").split(";", 1)[0].lower()
+                        if role in {"manifest", "audio", "subtitle"}:
+                            if not auxiliary_content_valid(role, data, content_type):
+                                raise MediaIncomplete("asset_wrong_content_type")
+                            return data, content_type or "application/octet-stream"
                         error = _media_payload_error(source_url=current, content_type=content_type, data=data)
                         if not data or error:
                             raise MediaIncomplete(error or "empty_media_response")
@@ -769,6 +804,8 @@ class MediaStorage:
         preserved_variants: Mapping[str, str] | None = None,
         version_post_role: str | None = None,
         downloaded: tuple[bytes, str] | None = None,
+        original_files: OriginalFiles | None = None,
+        file_role: str | None = None,
     ) -> tuple[dict, dict]:
         if version_post_role is not None and not re.fullmatch(
             r"cover_original|media_original_\d{2,}", version_post_role
@@ -778,7 +815,10 @@ class MediaStorage:
             raise MediaIncomplete("avatar_content_version_forbidden")
         if downloaded is not None:
             check()
-        data, content_type = downloaded if downloaded is not None else self._download(url, check=check, request=request)
+        download_args = {"role": file_role} if file_role in {"subtitle", "audio"} else {}
+        data, content_type = (
+            downloaded if downloaded is not None else self._download(url, check=check, request=request, **download_args)
+        )
         digest = hashlib.sha256(data).hexdigest()
         suffix = Path(urlsplit(url).path).suffix.lower()
         ext = suffix if suffix in _EXTENSIONS else mimetypes.guess_extension(content_type) or ".bin"
@@ -818,7 +858,13 @@ class MediaStorage:
             )
             return resolved
 
-        key = put_role(key, data, content_type, version_post_role)
+        record = original_files.record(data, digest, file_role) if original_files is not None and file_role else None
+        if record is not None and record.get("storage_key") and not preserved_key:
+            key = record["storage_key"]
+        else:
+            key = put_role(key, data, content_type, version_post_role)
+        if record is not None:
+            record.update(storage_key=key, url=self._url(key), content_type=content_type)
         entry = {
             "url": self._url(key),
             "format": ext.lstrip("."),
@@ -908,6 +954,7 @@ def mirror_snapshot(
     post_root = root + "/" + snapshot.shortcode
     stamp = utc_timestamp(snapshot.observed_at)
     preserved = snapshot.storage_keys()
+    files = OriginalFiles(snapshot.previous_file_metadata)
     cover, variants = storage.host(
         snapshot.thumbnail_url,
         root=post_root,
@@ -919,6 +966,8 @@ def mirror_snapshot(
         preserved_key=preserved.get("cover_original"),
         preserved_variants=preserved,
         version_post_role="cover_original",
+        original_files=files,
+        file_role="cover",
     )
     cover.update(source_role="cover", variant_key="cover_original", generated_at=stamp)
     # Match maintained within-post reuse for the exact source URL. A signed
@@ -941,10 +990,63 @@ def mirror_snapshot(
                 request=request,
                 preserved_key=preserved_key,
                 version_post_role=f"media_original_{position:02d}",
+                original_files=files,
+                file_role=f"media_{position:02d}",
             )
             hosted_by_source_url.setdefault(url.strip(), entry)
         entry.update(source_role="media", variant_key=f"media_original_{position:02d}", generated_at=stamp)
         originals.append(entry)
+        record = files.records.get(entry.get("sha256"))
+        role = f"media_{position:02d}"
+        if record and role not in record["roles"]:
+            record["roles"].append(role)
+    assets = list(snapshot.detail_assets)
+    manifests = list(snapshot.child_manifests)
+    if snapshot.inline_manifest:
+        manifests.append({"text": snapshot.inline_manifest})
+    by_url = {}
+    for asset in snapshot.detail_assets:
+        if asset.get("role") == "manifest" and asset.get("url"):
+            by_url.setdefault(asset["url"], []).append(asset.get("slide_index"))
+    if len(by_url) + len(manifests) > 32:
+        raise MediaIncomplete("manifest_limit_exceeded")
+    for item in manifests:
+        body = item["text"].encode("utf-8")
+        if 0 < len(body) <= DOCUMENT_LIMIT:
+            files.document(body)
+    for url, slides in by_url.items():
+        body, _ = storage._download(url, role="manifest", check=check, request=request)
+        for track in files.document(body, url):
+            assets.extend({**track, "slide_index": slide} for slide in slides)
+    extras = select_auxiliary(assets)
+    if len(extras) > 128:
+        raise MediaIncomplete("auxiliary_asset_limit_exceeded")
+    for item in extras:
+        role = item["role"]
+        # Content-address auxiliary originals; changed source bytes can coexist with earlier observations.
+        entry = hosted_by_source_url.get(item["url"])
+        if entry is None:
+            downloaded = storage._download(
+                item["url"], check=check, request=request, **({"role": role} if role != "cover" else {})
+            )
+            digest = hashlib.sha256(downloaded[0]).hexdigest()
+            entry, _ = storage.host(
+                item["url"],
+                root=post_root,
+                name=f"{role}-{digest}",
+                check=check,
+                request=request,
+                downloaded=downloaded,
+                original_files=files,
+                file_role=role,
+            )
+            hosted_by_source_url[item["url"]] = entry
+        record = files.records[entry["sha256"]]
+        if role not in record["roles"]:
+            record["roles"].append(role)
+        files.records[entry["sha256"]].setdefault("sources", []).append(
+            {key: item[key] for key in ("role", "slide_index", "language", "variant_id") if key in item}
+        )
     for variant in variants.values():
         variant["generated_at"] = stamp
     physical_originals = {item["storage_key"]: item for item in [cover, *originals]}
@@ -1070,7 +1172,7 @@ def mirror_snapshot(
         # The pre-host inventory and auxiliary prior-manifest evidence retain
         # the superseded identities; native source fields/clocks do not change.
         snapshot = replace(snapshot, preserved_storage_keys=resolved_keys, existing_manifest={})
-    return MediaResult(snapshot, post, comments, tuple(avatars))
+    return MediaResult(snapshot, post, comments, tuple(avatars), file_metadata=files.records)
 
 
 def _locked(conn: Any, table: str, keys: Mapping[str, Any]) -> dict[str, Any]:
@@ -1357,6 +1459,9 @@ def write_media(
         return identities
     if result.outcome != Outcome.COMMITTED:
         raise CanonicalWriteError("Unsupported media outcome")
+    saved_files = sidecar.get("file_metadata") or {}
+    if any(digest not in saved_files and digest not in result.file_metadata for digest in result.required_file_hashes):
+        raise CanonicalWriteError("Original file metadata is missing for offline replay; rerun Media")
     from trr_backend.ingestion.saved_owner_asset import commit_guard as saved_owner_asset_commit_guard
 
     saved_owner_asset_commit_guard(conn, run_id=run_id, account=account, target_key=target_key, result=result)
@@ -1398,6 +1503,17 @@ def write_media(
                 observed_at,
             ),
         )
+        if result.file_metadata:
+            from trr_backend.ingestion.instagram_original_media import merge_file_records
+
+            records = {
+                digest: merge_file_records(saved_files.get(digest, {}), record)
+                for digest, record in result.file_metadata.items()
+            }
+            cur.execute(
+                "update social.instagram_post_payloads set file_metadata=file_metadata || %s where post_id=%s",
+                (Json(records), source.post_id),
+            )
     for position, url in enumerate(fields["hosted_media_urls"]):
         asset = _locked(
             conn,

@@ -6075,7 +6075,7 @@ def test_sync_instagram_canonical_post_does_not_downgrade_catalog_metrics(
                 "comment_count = case when excluded.comment_count > coalesce(social.social_posts.comment_count, 0)"
                 in normalized_sql
             )
-            assert params[11] == 37
+            assert params[11] == 10
             return {"id": "canonical-1", "platform": "instagram", "source_id": "ABC123"}
         return {"id": "observation-1"}
 
@@ -6121,7 +6121,7 @@ def test_sync_instagram_canonical_post_does_not_downgrade_catalog_metrics(
             "media_repost_count": 0,
             "views": 0,
             "scraped_at": datetime(2026, 6, 19, tzinfo=UTC),
-            "raw_data": {"owner": {"id": "owner-1"}},
+            "raw_data": {"owner": {"id": "owner-1"}, "share_count": 10},
         },
         post=SimpleNamespace(),
         conn=None,
@@ -18299,6 +18299,11 @@ def test_get_social_account_profile_comments_filters_by_post_source_id(
             assert "c.parent_comment_id is null" in normalized_sql
             assert "to_jsonb(c) ->> 'parent_comment_external_id'" in normalized_sql
             assert "coalesce(to_jsonb(bc) ->> 'phase', '') = 'fb_crosspost'" in normalized_sql
+            preview_exclusion = "raw_data ->> 'source_snapshot_type', '') is distinct from 'listing_inline_sample'"
+            assert f"c.{preview_exclusion}" in normalized_sql
+            assert f"reply.{preview_exclusion}" in normalized_sql
+            assert "bc.raw_data ->> 'source_snapshot_type'" in normalized_sql
+            assert "in ('fb_crosspost', 'listing_inline_sample')" in normalized_sql
             assert "row_kind asc nulls last" in normalized_sql
             return [
                 {
@@ -18369,9 +18374,34 @@ def test_get_social_account_profile_comments_filters_by_post_source_id(
     assert payload["pagination_mode"] == "parent_threads"
 
 
+@pytest.mark.parametrize("typed_column", [False, True], ids=["legacy-raw", "typed-source"])
+def test_count_stored_instagram_comment_breakdown_excludes_inline_previews(monkeypatch, typed_column):
+    monkeypatch.setattr(social_repo, "_comment_lifecycle_supported", lambda *_, **__: True)
+    monkeypatch.setattr(social_repo, "_column_exists", lambda *_, **__: typed_column)
+
+    def fetch_all(sql, params):
+        assert params == [["post-1"]]
+        assert "c.raw_data ->> 'source_snapshot_type'" in sql
+        assert "not in ('fb_crosspost', 'listing_inline_sample')" in sql
+        assert ("nullif(c.source_snapshot_type" in sql) is typed_column
+        return [
+            {
+                "pid": "post-1",
+                "saved_parent_comments": 1,
+                "saved_child_replies": 0,
+                "saved_comments": 1,
+                "classified_missing_comments": 0,
+            }
+        ]
+
+    monkeypatch.setattr(social_repo.pg, "fetch_all", fetch_all)
+    assert social_repo._count_stored_instagram_comment_breakdown(["post-1"])["post-1"]["saved_comments"] == 1
+
+
 def test_get_social_account_catalog_post_detail_instagram_preserves_saved_discussion_payload(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(social_repo, "_relation_columns", lambda *_args, **_kwargs: set())
     monkeypatch.setattr(social_repo, "_assert_social_account_profile_exists", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(
         social_repo,
@@ -18402,7 +18432,7 @@ def test_get_social_account_catalog_post_detail_instagram_preserves_saved_discus
     )
     monkeypatch.setattr(
         social_repo,
-        "get_post_comments",
+        "_fetch_instagram_post_comment_detail_payload",
         lambda *_args, **_kwargs: {
             "platform": "instagram",
             "source_id": "ABC123",
@@ -18418,7 +18448,13 @@ def test_get_social_account_catalog_post_detail_instagram_preserves_saved_discus
                 }
             ],
             "total_comments_in_db": 1,
+            "comment_counts": {"instagram_saved_count": 1},
         },
+    )
+    monkeypatch.setattr(
+        social_repo,
+        "get_post_comments",
+        lambda *_args, **_kwargs: pytest.fail("the season read may contain listing previews"),
     )
 
     payload = social_repo.get_social_account_catalog_post_detail("instagram", "bravotv", source_id="ABC123")
@@ -18438,9 +18474,10 @@ def test_get_social_account_catalog_post_detail_instagram_preserves_saved_discus
     assert payload["total_comments_in_db"] == 1
 
 
-def test_get_social_account_catalog_post_detail_instagram_falls_back_to_post_id_comments(
+def test_get_social_account_catalog_post_detail_instagram_reads_verified_post_id_comments(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(social_repo, "_relation_columns", lambda *_args, **_kwargs: set())
     monkeypatch.setattr(social_repo, "_assert_social_account_profile_exists", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(
         social_repo,
@@ -18472,13 +18509,17 @@ def test_get_social_account_catalog_post_detail_instagram_falls_back_to_post_id_
     monkeypatch.setattr(
         social_repo,
         "get_post_comments",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(ValueError("Post not found")),
+        lambda *_args, **_kwargs: pytest.fail("the season read may contain listing previews"),
     )
 
     def _fake_fetch_all(sql: str, params: list[Any]) -> list[dict[str, Any]]:
         normalized_sql = " ".join(sql.lower().split())
+        if "as instagram_saved_count" in normalized_sql:
+            return [{"shortcode": "ABC123", "instagram_saved_count": 2}]
         assert "from social.instagram_comments c" in normalized_sql
         assert "where c.post_id = %s" in normalized_sql
+        assert "c.raw_data ->> 'source_snapshot_type'" in normalized_sql
+        assert "not in ('fb_crosspost', 'listing_inline_sample')" in normalized_sql
         assert params == ["post-1"]
         return [
             {
@@ -18517,12 +18558,86 @@ def test_get_social_account_catalog_post_detail_instagram_falls_back_to_post_id_
 
     assert payload["saved_comments"] == 2
     assert payload["total_comments_in_db"] == 2
+    assert payload["comment_counts"]["instagram_saved_count"] == 2
     assert len(payload["discussion_items"]) == 2
     assert payload["discussion_items"][0]["username"] == "viewer_b"
     assert payload["discussion_items"][0]["is_reply"] is True
     assert payload["discussion_items"][1]["username"] == "viewer_a"
     assert payload["discussion_items"][1]["media_urls"] == ["https://cdn.example/sticker.png"]
     assert payload["comments"][0]["replies"][0]["author"] == "viewer_b"
+
+
+@pytest.mark.parametrize("has_post_details", [False, True], ids=["earlier-schema", "post-details-schema"])
+def test_get_social_account_catalog_post_detail_instagram_keeps_independent_counts_and_private_fields(
+    monkeypatch: pytest.MonkeyPatch, has_post_details: bool
+) -> None:
+    monkeypatch.setattr(social_repo, "_assert_social_account_profile_exists", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(social_repo, "_fetch_shared_catalog_rows", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(social_repo, "_count_stored_comments", lambda *_args, **_kwargs: {"post-1": 2})
+    monkeypatch.setattr(
+        social_repo,
+        "_relation_columns",
+        lambda *_args, **_kwargs: (
+            {"post_id", "raw_data", "post_details", "file_metadata"} if has_post_details else {"post_id", "raw_data"}
+        ),
+    )
+    monkeypatch.setattr(
+        social_repo,
+        "_fetch_instagram_post_comment_detail_payload",
+        lambda *_args, **_kwargs: {"total_comments_in_db": 2, "comment_counts": {"post_reported_count": 0}},
+    )
+    observed_at = "2026-10-01T00:00:00Z"
+    details = {
+        "people": {"user_tags": [{"tag_x": 0, "tag_y": None, "decoded_native_key": "saved"}]},
+        "source_flags": {"source.is_explicit": False, "source.is_hidden": None},
+        "metrics": {
+            "fb_play_count": {"value": 0, "source": "fb_play_count", "observed_at": observed_at},
+            "views": {"value": 0, "source": "video_view_count", "observed_at": observed_at},
+            "share_count": {"value": 0, "source": "share_count", "observed_at": observed_at},
+        },
+    }
+    file_metadata = {"a" * 64: {"width": 1080, "completed_at": None}}
+
+    def fetch_one(sql: str, params: list[str]) -> dict[str, Any]:
+        assert "left join social.instagram_post_payloads" in sql
+        assert ("s.post_details" in sql) is has_post_details
+        assert ("s.file_metadata" in sql) is has_post_details
+        assert params == ["bravotv", False, "ABC123"]
+        return {
+            "id": "post-1",
+            "shortcode": "ABC123",
+            "likes": 0,
+            "views": 75,
+            "comments_count": 0,
+            "shares": 9,
+            "comments_disabled": False,
+            "__detail_raw_data": {
+                "video_play_count": 75,
+                "ig_play_count": 42,
+                "media_repost_count": 9,
+                "facebook_crosspost": {"likes_count": 0, "plays_count": 99},
+            },
+            **({"__detail_post_details": details, "__detail_file_metadata": file_metadata} if has_post_details else {}),
+        }
+
+    monkeypatch.setattr(social_repo.pg, "fetch_one", fetch_one)
+
+    payload = social_repo.get_social_account_catalog_post_detail("instagram", "bravotv", source_id="ABC123")
+
+    assert payload["saved_metrics"]["likes"] is None
+    assert payload["saved_metrics"]["comments"] == 0
+    assert payload["saved_metrics"]["views"] == (0 if has_post_details else None)
+    assert payload["saved_metrics"]["video_play_count"] == 75
+    assert payload["saved_metrics"]["ig_play_count"] == 42
+    assert payload["saved_metrics"]["reposts"] == 9
+    assert payload["saved_metrics"]["shares"] == (0 if has_post_details else None)
+    assert payload["saved_metrics"]["engagement"] is None
+    assert payload["flags"]["comments_disabled"] is False
+    assert payload["facebook_crosspost"]["comments_count"] is None
+    assert payload["facebook_crosspost"]["likes_count"] == 0
+    assert payload["facebook_crosspost"]["plays_count"] == (0 if has_post_details else 99)
+    assert payload["post_details"] == (details if has_post_details else None)
+    assert payload["file_metadata"] == (file_metadata if has_post_details else None)
 
 
 def test_get_social_account_profile_comments_tiktok_uses_persisted_post_detail_for_modal_reads(
@@ -20507,13 +20622,14 @@ def test_social_account_profile_post_item_maps_instagram_reposts_and_video_views
             "raw_data": {
                 "videoViewCount": 410992,
                 "repostCount": 37,
+                "shareCount": 10,
             },
         },
         account_handle="thetraitorsus",
     )
 
     assert payload["metrics"]["reposts"] == 37
-    assert payload["metrics"]["shares"] == 37
+    assert payload["metrics"]["shares"] == 10
     assert payload["metrics"]["video_views"] == 410992
     assert payload["metrics"]["saves"] is None
 

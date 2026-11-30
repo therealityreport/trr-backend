@@ -9014,6 +9014,106 @@ def test_job_runner_keeps_one_comment_relay_recovery_gap_incomplete(
     assert sample["stored_total_comments"] == 32
 
 
+@pytest.mark.parametrize(
+    ("location", "status", "reason"),
+    [
+        pytest.param(
+            "https://www.instagram.com/accounts/login/?next=%2Fp%2FDfe7AuRF-4-%2F",
+            "failed",
+            "login_required",
+            id="login-redirect",
+        ),
+        pytest.param(
+            "/p/login123/",
+            "retrying",
+            "graphql_relay_post_page_unavailable",
+            id="ordinary-redirect",
+        ),
+    ],
+)
+def test_bounded_public_job_distinguishes_bootstrap_login_redirect(
+    monkeypatch: pytest.MonkeyPatch, location: str, status: str, reason: str
+) -> None:
+    from trr_backend.repositories import social_season_analytics as repo
+    from trr_backend.socials.control_plane import run_lifecycle
+    from trr_backend.socials.instagram.comments_scrapling import fetcher
+    from trr_backend.socials.instagram.comments_scrapling import job_runner as jr
+
+    requests: list[httpx.Request] = []
+    persist = MagicMock()
+    public_recovery = MagicMock()
+    auth_fallback = MagicMock()
+    finish_job = MagicMock(return_value=True)
+    update_job_config = MagicMock(return_value={})
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        assert request.method == "GET"
+        assert request.url.path == "/p/Dfe7AuRF-4-/"
+        assert "cookie" not in request.headers
+        assert "authorization" not in request.headers
+        return httpx.Response(302, headers={"location": location})
+
+    monkeypatch.setenv("SOCIAL_INSTAGRAM_COMMENTS_PUBLIC_PROXY_ENABLED", "0")
+    monkeypatch.setattr(
+        fetcher,
+        "build_comments_async_client",
+        lambda **options: httpx.AsyncClient(transport=httpx.MockTransport(respond), **options),
+    )
+    monkeypatch.setattr(InstagramCommentsScraplingFetcher, "_pace_api_requests", AsyncMock(return_value=True))
+    monkeypatch.setattr(jr, "_load_expected_comment_counts", lambda **_kwargs: {"Dfe7AuRF-4-": 63})
+    monkeypatch.setattr(jr, "_load_comment_target_metadata", lambda **_kwargs: {})
+    monkeypatch.setattr(jr, "_load_instagram_comments_audit_cursor_resume_metadata", lambda **_kwargs: {})
+    monkeypatch.setattr(jr, "_load_public_replay_guard_rows", lambda **_kwargs: {})
+    monkeypatch.setattr(jr, "persist_instagram_comments_for_post", persist)
+    monkeypatch.setattr(jr, "_enqueue_auto_public_recovery_targets", public_recovery)
+    monkeypatch.setattr(jr, "_enqueue_auto_auth_fallback_targets", auth_fallback)
+    monkeypatch.setattr(repo, "_finish_job", finish_job)
+    monkeypatch.setattr(repo, "_update_job_config", update_job_config)
+    monkeypatch.setattr(run_lifecycle, "finalize_run_status", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
+    monkeypatch.setattr(repo, "_touch_job_heartbeat", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(repo, "_job_claim_write_scope", lambda *_args, **_kwargs: nullcontext(True))
+    monkeypatch.setattr(repo, "_emit_job_progress", lambda **_kwargs: True)
+
+    job = {
+        "id": "job-1",
+        "run_id": "run-1",
+        "config": {
+            "mode": "single_post",
+            "account": "bravotv",
+            "target_source_ids": ["Dfe7AuRF-4-"],
+            "max_comments_per_post": 80,
+            "comments_load_strategy": "public_relay",
+            "auto_public_recovery": True,
+        },
+        "attempt_count": 1,
+        "max_attempts": 12,
+    }
+    monkeypatch.setattr(jr.pg, "fetch_one", _active_comments_job_fetch_one(status))
+    jr.run_instagram_comments_scrapling_job(job, worker_id="test-worker")
+
+    assert len(requests) == 1
+    persist.assert_not_called()
+    public_recovery.assert_not_called()
+    auth_fallback.assert_not_called()
+    finish_job.assert_called_once()
+    finish = finish_job.call_args.kwargs
+    assert finish["status"] == status
+    metadata = finish["metadata"]
+    assert metadata["incomplete_fetch_reasons"] == {"Dfe7AuRF-4-": reason}
+    assert metadata["can_retry"] is (status == "retrying")
+    assert metadata["persist_counters"]["db_rows_written"] == 0
+    relay = metadata["top_level_checkpoint_summary"]["latest"]["diagnostic_metadata"]["relay"]
+    assert relay["post_page_status"] == 302
+    if status == "failed":
+        assert finish["last_error_code"] == "instagram_comments_public_recovery_pending"
+        assert metadata["runtime_metadata"]["public_block_signal_values"] == ["login_required"]
+        assert relay["post_page_location"] == "/accounts/login/"
+        update_job_config.assert_not_called()
+
+
 def test_job_runner_retries_saved_public_partial_with_remaining_gap(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

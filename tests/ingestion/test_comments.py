@@ -468,6 +468,71 @@ def test_preview_retained_but_never_promoted_to_full_comment_rows(database):
     assert not query(tx, "select * from social.instagram_comments where post_id=%s", (args["post_id"],))
 
 
+def test_public_relay_dto_adapter_keeps_origin_and_rejects_preview_rows():
+    from trr_backend.ingestion.comments import public_relay_comment_write_inputs
+
+    relay = "graphql_coauthor_relay_comments"
+    parent = {
+        "comment_id": "parent",
+        "source_snapshot_type": relay,
+        "post_shortcode": "post1",
+        "reply_count": 1,
+        "cursor_payload": {"adapter_family": "instagram_public_relay"},
+        "replies": [{"comment_id": "reply", "source_snapshot_type": relay, "post_shortcode": "post1"}],
+    }
+    normalized, sources = public_relay_comment_write_inputs([parent], shortcode="post1")
+    assert normalized[0].source_snapshot_type == "full_comments_scrape"
+    assert normalized[0].replies[0].source_snapshot_type == "full_comments_scrape"
+    assert normalized[0].replies[0].parent_comment_id == "parent"
+    assert sources[0]["cursor_payload"] == {"adapter_family": "instagram_public_relay", "source_snapshot_type": relay}
+    assert sources[0]["replies"][0]["cursor_payload"] == {"source_snapshot_type": relay}
+    assert parent["source_snapshot_type"] == relay
+    with pytest.raises(CommentSourceError, match="selected post and transport"):
+        public_relay_comment_write_inputs([parent], shortcode="post2")
+    with pytest.raises(CommentSourceError, match="selected post and transport"):
+        sample = {**parent, "source_snapshot_type": "listing_inline_sample"}
+        public_relay_comment_write_inputs([sample], shortcode="post1")
+
+
+def test_historical_listing_samples_are_excluded_until_full_observation_promotes_the_same_id(database):
+    from trr_backend.socials.instagram.comment_counts import load_inventory
+
+    store, tx, args = setup(database)
+    with tx() as conn, conn.cursor() as cur:
+        cur.execute(
+            """insert into social.instagram_comments
+            (post_id,comment_id,username,text,scraped_at,last_seen_at,source_snapshot_type,raw_data)
+            values (%s,'parent1','guest','Preview','2026-11-01','2026-11-01','listing_inline_sample',NULL),
+                   (%s,'unseen-preview','guest','Preview','2026-01-01','2026-01-01',NULL,
+                    '{"source_snapshot_type":"listing_inline_sample"}'::jsonb)
+            returning id, comment_id""",
+            (args["post_id"], args["post_id"]),
+        )
+        ids = {comment_id: identity for identity, comment_id in cur.fetchall()}
+        assert load_inventory([args["target_key"]], conn=conn)[args["target_key"]]["instagram_saved_count"] == 0
+
+    result = CommentActivity(store, source([NATIVE["rest"]]), clock=lambda: OBSERVED).execute(**args)
+    assert result["complete"] is True
+    rows = {
+        row["comment_id"]: row
+        for row in query(
+            tx,
+            "select id,comment_id,source_snapshot_type,is_missing from social.instagram_comments where post_id=%s",
+            (args["post_id"],),
+        )
+    }
+    assert rows["parent1"]["id"] == ids["parent1"]
+    assert rows["parent1"]["source_snapshot_type"] == "full_comments_scrape"
+    assert rows["unseen-preview"] == {
+        "id": ids["unseen-preview"],
+        "comment_id": "unseen-preview",
+        "source_snapshot_type": None,
+        "is_missing": False,
+    }
+    with tx() as conn:
+        assert load_inventory([args["target_key"]], conn=conn)[args["target_key"]]["instagram_saved_count"] == 2
+
+
 def test_graphql_native_likes_and_utc_timestamp_aliases_survive_replay():
     payload = copy.deepcopy(NATIVE["graphql"])
     node = payload["data"]["shortcode_media"]["edge_media_to_parent_comment"]["edges"][0]["node"]

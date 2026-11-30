@@ -78,7 +78,7 @@ def captured(database, stage=Stage.DETAILS, *, observed=NOW, caption="Original",
         "media_type": 1,
     }
     if partial:
-        payload.pop("comment_count")
+        payload.pop("display_url" if stage == Stage.DETAILS else "comment_count")
     parser = PARSER_VERSION
     if stage == Stage.COMMENTS:
         payload = {

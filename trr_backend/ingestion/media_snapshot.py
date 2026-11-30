@@ -293,6 +293,12 @@ class MediaSnapshotLoader:
                 comments_complete=True,
                 avatars_complete=True,
                 existing_manifest=manifest,
+                detail_assets=tuple(_mapping(sidecar.get("post_details")).get("assets") or ()),
+                inline_manifest=_mapping(_mapping(sidecar.get("post_details")).get("media")).get("video_dash_manifest"),
+                child_manifests=tuple(
+                    _mapping(_mapping(sidecar.get("post_details")).get("media")).get("child_manifests") or ()
+                ),
+                previous_file_metadata=_mapping(sidecar.get("file_metadata")),
                 include_comment_avatars=self.include_comment_avatars,
                 unavailable_avatars=unavailable_avatars,
                 inventory_fingerprint=inventory_fingerprint(post, comments),

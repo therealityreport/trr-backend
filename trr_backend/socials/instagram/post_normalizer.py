@@ -29,13 +29,11 @@ _COMMENT_SAMPLE_KEYS = (
 
 _REPOST_COUNT_ALIASES = (
     "media_repost_count",
-    "reshare_count",
-    "reshareCount",
     "repost_count",
     "repostCount",
-    "share_count",
-    "shareCount",
 )
+_SHARE_COUNT_ALIASES = ("reshare_count", "reshareCount", "share_count", "shareCount", "sharesCount")
+_PLAY_COUNT_ALIASES = ("play_count", "video_play_count", "videoPlayCount")
 
 
 @dataclass(slots=True)
@@ -198,6 +196,8 @@ class InstagramPost:
     video_duration: float | None = None
     video_play_count: int | None = None
     video_view_count: int | None = None
+    ig_play_count: int | None = None
+    share_count: int | None = None
     media_repost_count: int | None = None
     context_items: list[dict[str, Any]] = field(default_factory=list)
     child_posts: list[InstagramChildPost] = field(default_factory=list)
@@ -249,14 +249,12 @@ def normalize_instagram_post(payload: dict[str, Any], *, account_handle: str | N
         music_info=_extract_music_info(node),
         audio_url=_string_or_none(_first_value(node, "audioUrl", "audio_url")),
         video_duration=_coerce_float(_first_value(node, "videoDuration", "video_duration", "duration")),
-        video_play_count=_coerce_int_or_none(_first_value(node, "videoPlayCount", "video_play_count", "play_count")),
-        # Phase 3.3 / audit: original list duplicated "video_view_count"; the
-        # second slot now falls back to "play_count" so reels lacking
-        # videoViewCount but exposing play_count get a real number instead of
-        # None. Keep snake_case + camelCase variants for cross-payload coverage.
-        video_view_count=_coerce_int_or_none(
-            _first_value(node, "videoViewCount", "video_view_count", "play_count", "view_count")
+        video_play_count=_extract_count_aliases(node, _PLAY_COUNT_ALIASES),
+        video_view_count=_extract_count_aliases(
+            node, ("videoViewCount", "video_view_count", "view_count", "viewCount")
         ),
+        ig_play_count=_extract_count_aliases(node, ("ig_play_count", "igPlayCount")),
+        share_count=_extract_share_count(node),
         media_repost_count=_extract_repost_count(node),
         context_items=_extract_context_items(node),
         child_posts=child_posts,
@@ -421,6 +419,7 @@ def _extract_owner(node: dict[str, Any], *, account_handle: str | None) -> Insta
             user.get("profilePicUrlHd"),
             user.get("profile_pic_url"),
             user.get("profilePicUrl"),
+            user.get("profile_image_uri"),
         ),
         profile_pic_url_hd=_string_or_none(
             _first_value(node, "ownerProfilePicUrlHd")
@@ -459,7 +458,15 @@ def _extract_caption(node: dict[str, Any]) -> InstagramCaption:
             raw=raw_caption,
         )
     if isinstance(caption_value, str):
-        return InstagramCaption(text=caption_value)
+        return InstagramCaption(
+            text=caption_value,
+            caption_id=_string_or_none(_first_value(node, "caption_id", "captionId")),
+            created_at=_coerce_timestamp(_first_value(node, "caption_created_at", "captionCreatedAt")),
+            is_edited=_coerce_bool_or_none(_first_value(node, "caption_is_edited", "captionIsEdited")),
+            has_translation=_coerce_bool_or_none(
+                _first_value(node, "caption_has_translation", "captionHasTranslation")
+            ),
+        )
 
     edges = _edge_nodes(node.get("edge_media_to_caption"))
     for edge_node in edges:
@@ -617,6 +624,21 @@ def _extract_collaborators(node: dict[str, Any]) -> list[InstagramUser]:
     return collaborators
 
 
+def additional_image_variants(value: Any, *, path: str = "image_versions2.additional_candidates", depth: int = 0):
+    """Iterate image candidates, retaining the provider's named rendition or array position."""
+    if depth > 5:
+        return
+    if isinstance(value, dict):
+        if value.get("url") or value.get("src"):
+            yield path, value
+            return
+        for key, child in value.items():
+            yield from additional_image_variants(child, path=f"{path}.{key}", depth=depth + 1)
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            yield from additional_image_variants(child, path=f"{path}[{index}]", depth=depth + 1)
+
+
 def _extract_media_variants(node: dict[str, Any]) -> list[InstagramMediaVariant]:
     variants: list[InstagramMediaVariant] = []
     seen: set[str] = set()
@@ -645,10 +667,8 @@ def _extract_media_variants(node: dict[str, Any]) -> list[InstagramMediaVariant]
             )
         )
 
-    add(_first_value(node, "displayUrl", "display_url"), "image", "display_url", thumbnail=True)
-    add(_first_value(node, "thumbnail_src", "thumbnailUrl", "thumbnail_url"), "image", "thumbnail", thumbnail=True)
-    add(_first_value(node, "videoUrl", "video_url"), "video", "video_url")
-
+    for item in _as_list(node.get("images")):
+        add(item, "image", "images")
     for item in _as_list(node.get("displayResourceUrls")):
         add(item, "image", "displayResourceUrls", thumbnail=True)
     for item in _as_list(node.get("display_resources")):
@@ -673,6 +693,17 @@ def _extract_media_variants(node: dict[str, Any]) -> list[InstagramMediaVariant]
                 height=item.get("height"),
                 thumbnail=True,
             )
+    if isinstance(image_versions, dict):
+        for path, variant in additional_image_variants(image_versions.get("additional_candidates")):
+            add(
+                variant.get("url") or variant.get("src"),
+                "image",
+                path,
+                width=variant.get("width"),
+                height=variant.get("height"),
+                thumbnail=True,
+            )
+
     for item in _as_list(node.get("video_versions")):
         if isinstance(item, dict):
             add(item.get("url"), "video", "video_versions", width=item.get("width"), height=item.get("height"))
@@ -688,6 +719,11 @@ def _extract_media_variants(node: dict[str, Any]) -> list[InstagramMediaVariant]
         add(video_value.get("contentUrl") or video_value.get("url"), "video", "json_ld.video")
         add(video_value.get("thumbnailUrl"), "image", "json_ld.video.thumbnail", thumbnail=True)
 
+    add(_first_value(node, "displayUrl", "display_url"), "image", "display_url", thumbnail=True)
+    add(node.get("display_uri"), "image", "display_uri", thumbnail=True)
+    add(_first_value(node, "thumbnail_src", "thumbnailUrl", "thumbnail_url"), "image", "thumbnail", thumbnail=True)
+    add(_first_value(node, "videoUrl", "video_url"), "video", "video_url")
+
     return variants
 
 
@@ -698,17 +734,11 @@ def _select_primary_variant_url(
 ) -> str | None:
     normalized_media_type = str(media_type or "").strip().lower()
     expects_video = normalized_media_type in {"video", "reel"}
-    if expects_video:
-        for variant in media_variants:
-            if variant.media_type == "video":
-                return variant.url
-    for variant in media_variants:
-        if variant.media_type == "image":
-            return variant.url
-    for variant in media_variants:
-        if variant.media_type == "video":
-            return variant.url
-    return media_variants[0].url if media_variants else None
+    for kind in ("video", "image") if expects_video else ("image", "video"):
+        candidates = [item for item in media_variants if item.media_type == kind]
+        if candidates:
+            return max(candidates, key=lambda item: (item.width or 0) * (item.height or 0)).url
+    return None
 
 
 def _extract_primary_media_urls(
@@ -718,42 +748,31 @@ def _extract_primary_media_urls(
 ) -> list[str]:
     media_type = _determine_media_type(node)
     if media_type == "carousel" and child_posts:
-        return _dedupe(
-            [
-                selected
-                for child in child_posts
-                for selected in [_select_primary_variant_url(child.media_variants, media_type=child.media_type)]
-                if selected
-            ]
-        )
+        return [
+            selected
+            for child in child_posts
+            if (selected := _select_primary_variant_url(child.media_variants, media_type=child.media_type))
+        ]
     selected = _select_primary_variant_url(media_variants, media_type=media_type)
     return [selected] if selected else []
 
 
+def child_media_nodes(node: dict[str, Any]) -> list[tuple[int, dict]]:
+    for children_key in ("childPosts", "carousel_media"):
+        children = node.get(children_key)
+        if isinstance(children, list):
+            rows = [(i, child) for i, child in enumerate(children) if isinstance(child, dict)]
+            if rows:
+                return rows
+    return [
+        (i, edge["node"])
+        for i, edge in enumerate(_edges(node.get("edge_sidecar_to_children")))
+        if isinstance(edge.get("node"), dict)
+    ]
+
+
 def _extract_child_posts(node: dict[str, Any]) -> list[InstagramChildPost]:
-    children: list[InstagramChildPost] = []
-
-    raw_children = node.get("childPosts")
-    if isinstance(raw_children, list):
-        for index, child in enumerate(raw_children):
-            if isinstance(child, dict):
-                children.append(_normalize_child_post(child, index))
-        if children:
-            return children
-
-    carousel = node.get("carousel_media")
-    if isinstance(carousel, list):
-        for index, child in enumerate(carousel):
-            if isinstance(child, dict):
-                children.append(_normalize_child_post(child, index))
-        if children:
-            return children
-
-    sidecar = node.get("edge_sidecar_to_children")
-    for index, edge in enumerate(_edges(sidecar)):
-        child = _as_mapping(edge.get("node"))
-        children.append(_normalize_child_post(child, index))
-    return children
+    return [_normalize_child_post(child, index) for index, child in child_media_nodes(node)]
 
 
 def _normalize_child_post(child: dict[str, Any], index: int) -> InstagramChildPost:
@@ -803,8 +822,15 @@ def _extract_thumbnail_url(node: dict[str, Any], media_variants: list[InstagramM
             "thumbnail_url",
             "displayUrl",
             "display_url",
+            "display_uri",
         )
     )
+    sized_images = [v for v in media_variants if v.media_type == "image" and v.width and v.height]
+    if sized_images:
+        return max(sized_images, key=lambda v: (v.width or 0) * (v.height or 0)).url
+    native_image = next((variant for variant in media_variants if variant.source == "image_versions2"), None)
+    if native_image:
+        return native_image.url
     if explicit:
         return explicit
     for variant in media_variants:
@@ -873,7 +899,7 @@ def _extract_flags(node: dict[str, Any]) -> dict[str, bool]:
             "likeAndViewCountsDisabled",
             "hide_like_and_view_counts",
         ),
-        "paid_partnership": ("is_paid_partnership", "isPaidPartnership", "sponsored"),
+        "paid_partnership": ("is_paid_partnership", "isPaidPartnership", "paidPartnership", "sponsored"),
         "advertisement": ("isAdvertisement", "is_advertisement"),
         "reshare": ("is_reshare", "isReshare"),
         "viewer_has_liked": ("has_liked", "hasLiked"),
@@ -914,10 +940,17 @@ def _extract_context_items(node: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _extract_repost_count(node: dict[str, Any]) -> int | None:
-    """Source of truth for public Instagram repost aliases; add new aliases here, not at call sites."""
-    for key in _REPOST_COUNT_ALIASES:
-        if key not in node:
-            continue
+    return _extract_count_aliases(node, _REPOST_COUNT_ALIASES)
+
+
+def _extract_share_count(node: dict[str, Any]) -> int | None:
+    if node.get("share_count_disabled") is True:
+        return None
+    return _extract_count_aliases(node, _SHARE_COUNT_ALIASES)
+
+
+def _extract_count_aliases(node: dict[str, Any], aliases: tuple[str, ...]) -> int | None:
+    for key in aliases:
         parsed = _coerce_non_negative_int_or_none(node.get(key))
         if parsed is not None:
             return parsed

@@ -123,6 +123,14 @@ def _unknown(reason: str = "not_observed") -> dict[str, Any]:
     }
 
 
+def _observation_surface(field: str) -> str:
+    if field == "facebook_comments_notice":
+        return "instagram_public_comment_panel"
+    if field in {"fb_comment_count", "fbCommentCount"}:
+        return "instagram_media_response"
+    return "instagram_post_details"
+
+
 def _observation(value: int, field: str, raw: Mapping[str, Any], *, observed_at: Any = None) -> dict[str, Any]:
     snapshot = _mapping(raw.get("detail_snapshot"))
     return {
@@ -130,7 +138,7 @@ def _observation(value: int, field: str, raw: Mapping[str, Any], *, observed_at:
         "status": "observed",
         "source": "instagram_response",
         "source_field": field,
-        "source_surface": "instagram_post_details" if field != "fb_comment_count" else "instagram_media_response",
+        "source_surface": _observation_surface(field),
         "observed_at": _time(observed_at or snapshot.get("observed_at")),
         "evidence_reference": f"retained_payload:{field}",
         "observed_in_latest_response": None,
@@ -142,7 +150,7 @@ def _validated_observation(value: Any, metric: str) -> dict[str, Any]:
     candidate = _mapping(value)
     fields = {
         "post_reported_count": {"comment_count", "commentsCount", "edge_media_to_comment.count"},
-        "facebook_count_observed_on_instagram": {"fb_comment_count"},
+        "facebook_count_observed_on_instagram": {"fb_comment_count", "fbCommentCount", "facebook_comments_notice"},
     }
     field = candidate.get("source_field")
     if (
@@ -152,8 +160,7 @@ def _validated_observation(value: Any, metric: str) -> dict[str, Any]:
         or not isinstance(field, str)
         or field not in fields.get(metric, set())
         or candidate.get("source") != "instagram_response"
-        or candidate.get("source_surface")
-        != ("instagram_post_details" if metric == "post_reported_count" else "instagram_media_response")
+        or candidate.get("source_surface") != _observation_surface(field)
         or candidate.get("evidence_reference") != f"retained_payload:{field}"
     ):
         return _unknown("invalid_or_absent_retained_observation")
@@ -205,7 +212,10 @@ def observations_from_raw(
         ):
             result["post_reported_count"] = _observation(parsed, field, raw, observed_at=observed_at)
             break
-    facebook = count(raw.get("fb_comment_count"))
+    facebook_field = "fb_comment_count"
+    facebook = count(raw.get(facebook_field))
+    if facebook is None and (camel_facebook := count(raw.get("fbCommentCount"))) is not None:
+        facebook, facebook_field = camel_facebook, "fbCommentCount"
     native_facebook_observed = facebook is not None
     crosspost = _mapping(raw.get("facebook_crosspost"))
     # This retained object is produced exclusively from fb_comment_count.
@@ -214,7 +224,7 @@ def observations_from_raw(
     if facebook is not None and result["facebook_count_observed_on_instagram"]["value"] is None:
         result["facebook_count_observed_on_instagram"] = _observation(
             facebook,
-            "fb_comment_count",
+            facebook_field,
             raw,
             observed_at=observed_at if native_facebook_observed else crosspost.get("observed_at") or observed_at,
         )
@@ -353,13 +363,17 @@ def capture_detail_observations(post: Any, node: Mapping[str, Any], *, observed_
     post.comment_count_observation_conflicts = metadata["comment_count_observation_conflicts"]
 
 
+def comment_source_snapshot_type_sql(alias: str, *, typed_column: bool = True) -> str:
+    typed = f"{alias}.source_snapshot_type" if typed_column else f"to_jsonb({alias}) ->> 'source_snapshot_type'"
+    return f"coalesce(nullif({typed}, ''), {alias}.raw_data ->> 'source_snapshot_type', '')"
+
+
 def saved_count_sql(source_id_sql: str) -> str:
     # UNIQUE(shortcode) and UNIQUE(post_id, comment_id) preserve row identity.
-    # Null IDs are separate canonical rows; no JSON materialization is needed.
     return f"""(select count(*)
         from social.instagram_posts cp join social.instagram_comments c on c.post_id = cp.id
         where cp.shortcode = {source_id_sql} and c.is_missing is not true
-          and coalesce(c.source_snapshot_type, '') <> 'fb_crosspost')"""
+          and {comment_source_snapshot_type_sql("c")} not in ('fb_crosspost', 'listing_inline_sample'))"""
 
 
 def _query(sql: str, params: list[Any], *, conn: Any | None = None) -> list[dict[str, Any]]:
@@ -380,7 +394,7 @@ def load_inventory(source_ids: Sequence[str], *, conn: Any | None = None) -> dic
         return {}
     try:
         rows = _query(
-            """
+            f"""
             select p.shortcode,
               count(*) filter (where c.is_missing is not true)::int as instagram_saved_count,
               count(*) filter (
@@ -405,7 +419,7 @@ def load_inventory(source_ids: Sequence[str], *, conn: Any | None = None) -> dic
             from social.instagram_posts p
             join social.instagram_comments c on c.post_id = p.id
             where p.shortcode = any(%s)
-              and coalesce(c.source_snapshot_type, '') <> 'fb_crosspost'
+              and {comment_source_snapshot_type_sql("c")} not in ('fb_crosspost', 'listing_inline_sample')
             group by p.shortcode
         """,
             [keys],
@@ -458,7 +472,7 @@ def _source_count_projection(raw: str) -> str:
     """
     return f"""jsonb_path_query_array({raw}, '$.keyvalue() ? (
         @.key == "{OBSERVATION_KEY}" || @.key == "comment_count_observation_conflicts"
-        || @.key == "fb_comment_count" || @.key == "facebook_crosspost"
+        || @.key == "fb_comment_count" || @.key == "fbCommentCount" || @.key == "facebook_crosspost"
     )')"""
 
 
@@ -467,7 +481,13 @@ def _projected_raw(value: Any) -> Mapping[str, Any]:
         return value
     if not isinstance(value, list):
         return {}
-    allowed = {OBSERVATION_KEY, "comment_count_observation_conflicts", "fb_comment_count", "facebook_crosspost"}
+    allowed = {
+        OBSERVATION_KEY,
+        "comment_count_observation_conflicts",
+        "fb_comment_count",
+        "fbCommentCount",
+        "facebook_crosspost",
+    }
     return {
         item["key"]: item.get("value")
         for item in value
