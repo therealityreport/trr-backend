@@ -389,6 +389,17 @@ def _fetch_instagram_following_rows(
     account_handle: str,
     config: Mapping[str, Any],
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    return _fetch_instagram_relationship_rows(account_handle=account_handle, config=config, direction="following")
+
+
+def _fetch_instagram_relationship_rows(
+    *,
+    account_handle: str,
+    config: Mapping[str, Any],
+    direction: str,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    if direction not in {"followers", "following"}:
+        raise ValueError("Instagram relationship direction must be followers or following.")
     scraper = _room("_instagram_profile_scraper")(config, account_handle=account_handle)
     delay_seconds = float(config.get("delay_seconds") or 0)
     profile_payload = None
@@ -410,8 +421,8 @@ def _fetch_instagram_following_rows(
     user_id = str(user.get("id") or user.get("pk") or "").strip()
     if not user_id:
         raise _legacy_value("SharedStageRuntimeError", _LocalSharedStageRuntimeError)(
-            f"Instagram following scrape failed for @{account_handle}: missing profile id",
-            error_code="instagram_following_missing_profile_id",
+            f"Instagram {direction} scrape failed for @{account_handle}: missing profile id",
+            error_code=f"instagram_{direction}_missing_profile_id",
             retryable=True,
             runtime_metadata={"profile_payload": _metadata_dict(profile_payload or {})},
         )
@@ -425,14 +436,18 @@ def _fetch_instagram_following_rows(
     page_size = max(1, min(_normalize_non_negative_int(config.get("page_size")) or 50, 200))
     max_relationships = max(1, min(_normalize_non_negative_int(config.get("max_relationships")) or page_size, 5000))
     cursor = str(config.get("cursor") or config.get("max_id") or "").strip() or None
+    started_with_cursor = cursor is not None
+    seen_cursors = {cursor} if cursor else set()
+    seen_usernames: set[str] = set()
     rows: list[dict[str, Any]] = []
     page_count = 0
     has_more = False
+    coverage_gap = False
     while page_count < max_pages and len(rows) < max_relationships:
         params: dict[str, Any] = {"count": min(page_size, max_relationships - len(rows))}
         if cursor:
             params["max_id"] = cursor
-        url = f"https://www.instagram.com/api/v1/friendships/{user_id}/following/"
+        url = f"https://www.instagram.com/api/v1/friendships/{user_id}/{direction}/"
         request_cookies = scraper._request_cookies()  # noqa: SLF001
         headers = scraper._get_headers(f"https://www.instagram.com/{account_handle}/")  # noqa: SLF001
         headers["x-asbd-id"] = str(os.getenv("INSTAGRAM_WEB_X_ASBD_ID") or getattr(scraper, "WEB_X_ASBD_ID", "359341"))
@@ -461,13 +476,20 @@ def _fetch_instagram_following_rows(
             headers["x-ig-www-claim"] = ig_www_claim
         payload = scraper._request_client.get_json(  # noqa: SLF001
             url,
-            query_type="profile_following",
+            query_type=f"profile_{direction}",
             headers=headers,
             cookies=request_cookies,
             params=params,
             timeout=(10, 30),
             sender=scraper._get,  # noqa: SLF001
         )
+        raw_rows = payload.get("users") if isinstance(payload.get("users"), list) else payload.get("items")
+        if payload.get("status", "ok") != "ok" or not isinstance(raw_rows, list):
+            raise _legacy_value("SharedStageRuntimeError", _LocalSharedStageRuntimeError)(
+                f"Instagram {direction} response for @{account_handle} did not contain a relationship page.",
+                error_code="instagram_relationship_page_unavailable",
+                retryable=False,
+            )
         page_rows, next_cursor, has_more = _room("_instagram_following_rows_from_payload")(
             payload,
             owner_username=account_handle,
@@ -475,13 +497,34 @@ def _fetch_instagram_following_rows(
             source_page_ordinal=page_count,
             starting_rank=len(rows),
         )
-        rows.extend(page_rows)
+        coverage_gap |= len(raw_rows) != len(page_rows)
+        for row in page_rows:
+            username = _normalize_account_handle(row.get("username"))
+            if not username:
+                coverage_gap = True
+                continue
+            if username in seen_usernames:
+                continue
+            seen_usernames.add(username)
+            if direction == "followers":
+                row["type"] = "Followers"
+            row["source_rank"] = len(rows)
+            rows.append(row)
         page_count += 1
-        if not next_cursor or not has_more:
-            cursor = next_cursor
-            break
         cursor = next_cursor
+        if not next_cursor or not has_more or next_cursor in seen_cursors:
+            break
+        seen_cursors.add(next_cursor)
     returned_rows = rows[:max_relationships]
+    reported_count = _instagram_profile_relationship_count_from_payload(profile_payload, direction)
+    complete = (
+        not started_with_cursor
+        and not coverage_gap
+        and not has_more
+        and len(rows) == len(returned_rows)
+        and reported_count is not None
+        and len(returned_rows) == reported_count
+    )
     return returned_rows, {
         "profile_payload": _metadata_dict(profile_payload or {}),
         "profile_id": user_id,
@@ -491,7 +534,8 @@ def _fetch_instagram_following_rows(
         "max_pages": max_pages,
         "max_relationships": max_relationships,
         "rows_fetched": len(returned_rows),
-        "profile_following_count": _instagram_profile_following_count_from_payload(profile_payload),
+        f"profile_{direction}_count": reported_count,
+        "source_is_complete": complete,
     }
 
 
@@ -639,6 +683,8 @@ def _instagram_profile_snapshot_tables_ready(*, conn: Any | None = None) -> bool
 def _instagram_following_snapshot_is_complete(snapshot_metadata: Mapping[str, Any] | None) -> bool:
     if not isinstance(snapshot_metadata, Mapping) or not snapshot_metadata:
         return False
+    if snapshot_metadata.get("source_is_complete") is False:
+        return False
     next_cursor = str(snapshot_metadata.get("next_cursor") or "").strip()
     if bool(snapshot_metadata.get("has_more")) or next_cursor:
         return False
@@ -703,12 +749,21 @@ def _coerce_instagram_completeness_count(value: Any) -> int | None:
 
 
 def _instagram_profile_following_count_from_payload(profile_payload: Any) -> int | None:
+    return _instagram_profile_relationship_count_from_payload(profile_payload, "following")
+
+
+def _instagram_profile_relationship_count_from_payload(profile_payload: Any, direction: str) -> int | None:
     payload = _metadata_dict(profile_payload or {})
     data = _metadata_dict(payload.get("data"))
     user = data.get("user") if isinstance(data.get("user"), Mapping) else payload.get("user")
     if not isinstance(user, Mapping):
         user = payload
-    for key in ("follows_count", "following_count", "followsCount", "edge_follow"):
+    keys = (
+        ("follower_count", "followers_count", "followersCount", "edge_followed_by")
+        if direction == "followers"
+        else ("follows_count", "following_count", "followsCount", "edge_follow")
+    )
+    for key in keys:
         parsed = _coerce_instagram_completeness_count(user.get(key))
         if parsed is not None:
             return parsed
