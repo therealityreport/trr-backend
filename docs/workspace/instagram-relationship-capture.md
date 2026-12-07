@@ -1,29 +1,62 @@
 # Instagram relationship capture
 
-Run the TRR worker from `TRR-Backend`. The default provider makes direct
-anonymous HTTP requests. It runs without an Instagram account, API key, paid
-provider or browser.
+Run the worker from `TRR-Backend`. Public mode uses direct HTTP without an
+Instagram login, API key, paid provider, or browser.
 
 ```sh
 .venv/bin/python -m scripts.socials.instagram.relationships_worker \
   jessesols anotherhandle --output relationship-capture.json
 ```
 
-The worker records public profile counts, capture times, observed list usernames
-when available, and pair comparisons. Each direction can be true, false, or
-unknown. A positive observation can come from the source account's following
-list or the target account's follower list. An absence requires a complete
-capture in at least one of those lists.
+Positional inputs default to both directions. To collect outgoing follows, add
+`--direction following` or supply a JSON batch with `--input`. JSON batches
+default to outgoing follows and accept `usernames` and an optional `resultsLimit`.
 
-Use `--direction following` to request outgoing follows only. The default
-requests both directions. The page and relationship options bound the work.
-When Instagram denies anonymous list access, the worker records the affected
-direction as unavailable and continues collecting readable public counts.
-An incomplete public capture returns exit status 1 and retains its JSON.
+```json
+{"usernames": ["jessesols", "anotherhandle"], "resultsLimit": 1000}
+```
 
-December 5, 2026 HTTP probes on a public profile returned counts and HTTP 401
-for both relationship list endpoints. The public profile count does not prove
-who follows whom.
+```sh
+.venv/bin/python -m scripts.socials.instagram.relationships_worker \
+  --input batch.json --output first.json
+```
 
-The worker writes a local export. The existing authenticated mode remains
-available with `--provider native` and uses the existing scraper session.
+### Resume a capture
+
+Public mode commits the accepted rows, unused rows from the last page, and
+the next cursor together in `OUTPUT.checkpoint/`. After an interruption, repeat
+the command if it has yet to create the export. To continue a saved export,
+pass the original checkpoint and a new output path.
+
+```sh
+.venv/bin/python -m scripts.socials.instagram.relationships_worker \
+  --input batch.json --checkpoint first.json.checkpoint --output next.json
+```
+
+The checkpoint belongs to the same accounts, directions, and page size. Resumed
+exports include the earlier accepted rows. `resultsLimit` or `--max-relationships`
+sets the maximum new rows per account, direction, and invocation, up to 5,000.
+`--max-pages` limits new source pages per account and direction. Completed snapshots
+retain their observation times on resume. Use a new checkpoint for a fresh capture.
+
+### Interpret the export
+
+Each list reports `rows_collected`, `pages_fetched`, `reported_count`, `complete`,
+and `can_resume`. A row includes the owner, related username, observation time,
+and stable user ID when available. `can_resume` means a cursor or buffered page
+is saved. The worker reports a stop reason when it cannot complete a list and
+records the HTTP status when available. After a rate limit, wait for the
+reported `retry_after_seconds` before continuing.
+
+A positive pair result can come from any observed row. A negative result
+requires a successful list response, usable pagination through the end, and
+agreement with an exact profile count. A rounded count, inaccessible list, or
+short final page leaves unobserved pairs unknown. Public mode exits with status
+0 for complete results, 1 after writing an incomplete capture, and 130 after
+an interruption.
+
+On December 7, 2026, the public CLI read a following count of 191 for Adam
+Wainwright. Instagram returned HTTP 401 for the list request. The export
+recorded `authentication_required` and zero list pages. Live retrieval needs
+an upstream source that serves following pages to anonymous HTTP clients.
+The existing authenticated CLI mode is available via `--provider native`.

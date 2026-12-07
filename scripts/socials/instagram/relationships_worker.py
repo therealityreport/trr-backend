@@ -5,20 +5,26 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
+import sys
 from collections.abc import Iterable
 from datetime import UTC, datetime
 from itertools import combinations
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from requests import RequestException
 
-from scripts.socials.instagram.public_relationships import collect_public_lists
+from scripts.socials.instagram.public_relationships import USERNAME, collect_public_lists
+from scripts.socials.instagram.relationship_checkpoint import open_checkpoint
 from trr_backend.socials.instagram.profile_stages import (
     _fetch_instagram_relationship_rows,
     _local_normalize_social_account_profile_handle,
 )
 from trr_backend.socials.instagram.request_client import InstagramRequestFailure
 from trr_backend.utils.env import load_env
+
+MAX_RELATIONSHIPS = 5000
 
 
 def compare_accounts(accounts: list[str], captures: dict) -> list[dict]:
@@ -101,44 +107,90 @@ def collect_relationships(accounts: list[str], directions: Iterable[str], config
     }
 
 
+def _read_batch(path: Path) -> tuple[list[str], int | None]:
+    batch = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(batch, dict) or set(batch) - {"usernames", "resultsLimit"}:
+        raise ValueError("Batch input must be an object with usernames and an optional resultsLimit.")
+    accounts = batch.get("usernames")
+    if not isinstance(accounts, list) or not accounts or not all(isinstance(account, str) for account in accounts):
+        raise ValueError("Batch usernames must be a nonempty list of Instagram usernames.")
+    limit = batch.get("resultsLimit")
+    if "resultsLimit" in batch and (type(limit) is not int or not 1 <= limit <= MAX_RELATIONSHIPS):
+        raise ValueError(f"resultsLimit must be an integer between 1 and {MAX_RELATIONSHIPS}.")
+    return accounts, limit
+
+
+def _write_capture(path: Path, result: dict) -> None:
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, prefix=".relationship-capture-") as output:
+        json.dump(result, output, ensure_ascii=False, indent=2)
+        output.write("\n")
+        output.flush()
+        os.fsync(output.fileno())
+        os.link(output.name, path)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("accounts", nargs="+", help="Instagram usernames")
+    parser.add_argument("accounts", nargs="*", help="Instagram usernames")
+    parser.add_argument("--input", type=Path, help="JSON file with usernames and optional resultsLimit")
     parser.add_argument("--provider", choices=("public", "native"), default="public")
-    parser.add_argument("--direction", choices=("both", "followers", "following"), default="both")
+    parser.add_argument("--direction", choices=("both", "followers", "following"))
     parser.add_argument("--max-pages", type=int, choices=range(1, 26), default=25, metavar="1–25")
     parser.add_argument("--page-size", type=int, choices=range(1, 201), default=200, metavar="1–200")
-    parser.add_argument("--max-relationships", type=int, choices=range(1, 5001), default=5000, metavar="1–5000")
+    parser.add_argument("--max-relationships", type=int, choices=range(1, MAX_RELATIONSHIPS + 1), metavar="1–5000")
+    parser.add_argument("--checkpoint", type=Path, help="Public-mode checkpoint directory to create or resume")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    try:
-        accounts = list(dict.fromkeys(_local_normalize_social_account_profile_handle(arg) for arg in args.accounts))
-    except ValueError as exc:
-        parser.error(str(exc))
+
+    if bool(args.accounts) == bool(args.input):
+        parser.error("Enter account usernames or supply --input.")
+    if args.provider == "native" and (args.input or args.checkpoint):
+        parser.error("--input and --checkpoint require the public provider.")
     if args.output.exists() or not args.output.parent.is_dir():
         parser.error("--output must name a new file in an existing directory")
-    directions = ("following", "followers") if args.direction == "both" else (args.direction,)
+    try:
+        input_accounts, batch_limit = _read_batch(args.input) if args.input else (args.accounts, None)
+        accounts = list(dict.fromkeys(_local_normalize_social_account_profile_handle(arg) for arg in input_accounts))
+        if args.input and any(not USERNAME.fullmatch(account) for account in accounts):
+            raise ValueError("Batch input contains an invalid Instagram username.")
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+    if args.max_relationships and batch_limit is not None:
+        parser.error("Set the row limit with resultsLimit or --max-relationships.")
+    direction = args.direction or ("following" if args.input else "both")
+    directions = ("following", "followers") if direction == "both" else (direction,)
     limits = {
         "max_pages": args.max_pages,
         "page_size": args.page_size,
-        "max_relationships": args.max_relationships,
+        "max_relationships": args.max_relationships or batch_limit or MAX_RELATIONSHIPS,
     }
-    if args.provider == "native":
-        load_env()
-        result = collect_relationships(accounts, directions, limits | {"delay_seconds": 1})
-    else:
-        started_at = datetime.now(UTC).isoformat()
-        captures = collect_public_lists(accounts, directions, **limits)
-        result = {
-            "started_at": started_at,
-            "provider": "public",
-            "accounts": captures,
-            "pairs": compare_accounts(accounts, captures),
-        }
-    descriptor = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(descriptor, "w", encoding="utf-8") as output:
-        json.dump(result, output, ensure_ascii=False, indent=2)
-        output.write("\n")
+    try:
+        if args.provider == "native":
+            load_env()
+            result = collect_relationships(accounts, directions, limits | {"delay_seconds": 1})
+        else:
+            checkpoint_path = args.checkpoint or args.output.with_name(f"{args.output.name}.checkpoint")
+            output_path = args.output.resolve()
+            if output_path.is_relative_to(checkpoint_path.resolve()):
+                raise ValueError("Output must be outside the checkpoint directory.")
+            started_at = datetime.now(UTC).isoformat()
+            with open_checkpoint(
+                checkpoint_path, accounts=accounts, directions=directions, page_size=args.page_size
+            ) as checkpoint:
+                captures = collect_public_lists(accounts, directions, checkpoint=checkpoint, **limits)
+            result = {
+                "started_at": started_at,
+                "provider": "public",
+                "accounts": captures,
+                "pairs": compare_accounts(accounts, captures),
+            }
+        _write_capture(args.output, result)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        parser.error(str(exc))
+    except KeyboardInterrupt:
+        if args.provider == "public":
+            print("Capture interrupted. Saved pages are available in the checkpoint.", file=sys.stderr)
+        return 130
     if args.provider == "public":
         return 0 if all(item["complete"] for account in result["accounts"].values() for item in account.values()) else 1
     return 0 if any("usernames" in item for account in result["accounts"].values() for item in account.values()) else 1
