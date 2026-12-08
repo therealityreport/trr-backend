@@ -60,3 +60,25 @@ Wainwright. Instagram returned HTTP 401 for the list request. The export
 recorded `authentication_required` and zero list pages. Live retrieval needs
 an upstream source that serves following pages to anonymous HTTP clients.
 The existing authenticated CLI mode is available via `--provider native`.
+
+### Signed-in capture
+
+`--provider native` sends the same list request with TRR's saved Instagram
+session. It accepts account arguments or the same `--input` batch file, and
+writes `"provider": "native"` in the export. It has no checkpoint, so it
+rejects `--checkpoint`. It stops the remaining accounts after a rate limit or
+a non-retryable failure, so one session failure does not repeat across the batch.
+It also stops when the first two accounts both fail the profile lookup, and
+records `profile_lookup_failing_check_saved_session`. That pattern usually means
+the saved session is signed out; renew it before you run again.
+
+Signed-in mode reads each profile ID and exact counts from the signed-out profile
+page first, because TRR's signed-in profile query can fail while the list request
+works. To renew the session from Chrome, pass the profile's display name, for
+example `--chrome-profile "codex"`. An email that several profiles list resolves
+to the profile whose primary account it is, and otherwise fails as ambiguous.
+
+```sh
+.venv/bin/python -m scripts.socials.instagram.relationships_worker \
+  --provider native --input batch.json --output signed-in.json
+```

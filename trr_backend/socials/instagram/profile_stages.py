@@ -402,9 +402,14 @@ def _fetch_instagram_relationship_rows(
         raise ValueError("Instagram relationship direction must be followers or following.")
     scraper = _room("_instagram_profile_scraper")(config, account_handle=account_handle)
     delay_seconds = float(config.get("delay_seconds") or 0)
-    profile_payload = None
+    # Optional caller-supplied profile (data.user.id and counts) for callers that already resolved it.
+    known_profile = config.get("known_profile_payload")
+    known_user = _metadata_dict(_metadata_dict(known_profile or {}).get("data")).get("user")
+    profile_payload = (
+        known_profile if isinstance(known_user, Mapping) and str(known_user.get("id") or "").strip().isdigit() else None
+    )
     fetch_profile_page_content = getattr(scraper, "fetch_profile_page_content_graphql", None)
-    if callable(fetch_profile_page_content):
+    if profile_payload is None and callable(fetch_profile_page_content):
         profile_payload = fetch_profile_page_content(
             account_handle,
             delay=delay_seconds,

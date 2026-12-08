@@ -94,21 +94,44 @@ def _cookie_fingerprint(cookies: dict[str, str]) -> str:
 
 
 def _find_chrome_profile(profile_name: str) -> Path:
-    """Find a Chrome profile directory by its display name."""
-    for entry in CHROME_PROFILE_DIR.iterdir():
+    """Find a Chrome profile directory by display name, primary account, or a unique signed-in email.
+
+    A profile can list several Google accounts, so an email that appears in more than one profile
+    resolves to the profile whose primary account it is, and otherwise fails as ambiguous.
+    """
+    wanted = profile_name.strip().lower()
+    by_name: list[Path] = []
+    by_primary: list[Path] = []
+    by_email: list[Path] = []
+    try:
+        # Chrome's own profile list holds each profile's display name and primary account.
+        info_cache = json.loads((CHROME_PROFILE_DIR / "Local State").read_text())["profile"]["info_cache"]
+    except (OSError, KeyError, TypeError, json.JSONDecodeError):
+        info_cache = {}
+    for entry in sorted(CHROME_PROFILE_DIR.iterdir()):
         prefs_file = entry / "Preferences"
         if not prefs_file.is_file():
             continue
         try:
             prefs = json.loads(prefs_file.read_text())
-            name = prefs.get("profile", {}).get("name", "")
-            # Also check the account info / email
-            account_info = prefs.get("account_info", [])
-            emails = [a.get("email", "") for a in account_info if isinstance(a, dict)]
-            if name.lower() == profile_name.lower() or profile_name.lower() in [e.lower() for e in emails]:
-                return entry
         except (json.JSONDecodeError, OSError):
             continue
+        info = info_cache.get(entry.name) if isinstance(info_cache.get(entry.name), dict) else {}
+        account_info = [a for a in prefs.get("account_info", []) if isinstance(a, dict)]
+        emails = [str(a.get("email", "")).lower() for a in account_info]
+        names = {str(info.get("name", "")).lower(), str(prefs.get("profile", {}).get("name", "")).lower()}
+        if wanted in names:
+            by_name.append(entry)
+        if str(info.get("user_name", "")).lower() == wanted:
+            by_primary.append(entry)
+        if wanted in emails:
+            by_email.append(entry)
+    for matches in (by_name, by_primary, by_email):
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            names = ", ".join(entry.name for entry in matches)
+            raise FileNotFoundError(f"Chrome profile '{profile_name}' is ambiguous ({names}); pass its display name.")
     raise FileNotFoundError(f"Chrome profile '{profile_name}' not found. Available profiles in {CHROME_PROFILE_DIR}")
 
 

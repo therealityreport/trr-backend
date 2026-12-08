@@ -63,3 +63,57 @@ def test_rate_limit_stops_remaining_captures(monkeypatch):
     assert result["accounts"]["a"]["following"]["error"] == "rate_limited"
     assert result["accounts"]["b"]["followers"]["skipped_after"] == "rate_limited"
     assert result["pairs"][0]["classification"] == "unverified"
+
+
+def _missing_profile(direction="following"):
+    exc = RuntimeError("missing profile id")
+    exc.error_code = f"instagram_{direction}_missing_profile_id"
+    return exc
+
+
+def test_repeated_profile_failures_stop_batch_before_any_success(monkeypatch):
+    calls = []
+
+    def fail(**kwargs):
+        calls.append(kwargs["account_handle"])
+        raise _missing_profile()
+
+    monkeypatch.setattr(worker, "_fetch_instagram_relationship_rows", fail)
+    result = worker.collect_relationships(["a", "b", "c", "d"], ["following"], {})
+    assert calls == ["a", "b"]
+    assert result["accounts"]["c"]["following"]["skipped_after"] == "profile_lookup_failing_check_saved_session"
+
+
+def test_single_missing_profile_after_success_does_not_stop_batch(monkeypatch):
+    calls = []
+    meta = {"profile_id": "1", "profile_following_count": 0, "pages_fetched": 1, "has_more": False}
+
+    def fetch(**kwargs):
+        calls.append(kwargs["account_handle"])
+        if kwargs["account_handle"] in {"b", "c"}:
+            raise _missing_profile()
+        return [], meta | {"source_is_complete": True}
+
+    monkeypatch.setattr(worker, "_fetch_instagram_relationship_rows", fetch)
+    worker.collect_relationships(["a", "b", "c", "d"], ["following"], {})
+    assert calls == ["a", "b", "c", "d"]
+
+
+def test_known_profile_payload_skips_signed_in_profile_lookup(monkeypatch):
+    def unexpected(*_a, **_kw):
+        raise AssertionError("profile lookup must be skipped")
+
+    scraper = SimpleNamespace(
+        fetch_profile_page_content_graphql=unexpected,
+        fetch_profile_info=unexpected,
+        _get_profile_page_context_cache_entry=lambda _handle: {},
+        _request_cookies=lambda: {},
+        _get_headers=lambda _url: {},
+        _request_client=SimpleNamespace(get_json=lambda url, **_kw: {"users": [{"username": "x"}]}),
+        _get=None,
+    )
+    monkeypatch.setattr(profile_stages, "_instagram_profile_scraper", lambda *_a, **_kw: scraper)
+    reader = lambda account: {"data": {"user": {"id": "77", "following_count": 1}}}  # noqa: E731
+    result = worker.collect_relationships(["subject"], ["following"], {"max_pages": 1}, profile_reader=reader)
+    capture = result["accounts"]["subject"]["following"]
+    assert (capture["profile_id"], capture["reported_count"], capture["complete"]) == ("77", 1, True)

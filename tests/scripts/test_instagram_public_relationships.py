@@ -101,6 +101,56 @@ def test_public_cli_does_not_load_authenticated_environment(monkeypatch, tmp_pat
     load_env.assert_not_called()
 
 
+def test_native_cli_reads_batch_input_with_saved_session(monkeypatch, tmp_path):
+    batch = tmp_path / "batch.json"
+    batch.write_text(json.dumps({"usernames": ["Alpha", "beta", "alpha"], "resultsLimit": 30}))
+    destination = tmp_path / "capture.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["relationships_worker", "--provider", "native", "--input", str(batch), "--output", str(destination)],
+    )
+    load_env = Mock()
+    monkeypatch.setattr(worker, "load_env", load_env)
+    calls = []
+
+    def collect(accounts, directions, config, profile_reader=None):
+        assert callable(profile_reader)
+        calls.append((accounts, directions, config))
+        return {"accounts": {"alpha": {"following": {"complete": False, "usernames": ["beta"]}}}, "pairs": []}
+
+    monkeypatch.setattr(worker, "collect_relationships", collect)
+    assert worker.main() == 0
+    assert calls == [
+        (
+            ["alpha", "beta"],
+            ("following",),
+            {"max_pages": 25, "page_size": 200, "max_relationships": 30, "delay_seconds": 1},
+        )
+    ]
+    assert json.loads(destination.read_text())["provider"] == "native"
+    load_env.assert_called_once()
+
+
+def test_native_cli_rejects_public_checkpoint(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "relationships_worker",
+            "alpha",
+            "--provider",
+            "native",
+            "--checkpoint",
+            str(tmp_path / "c"),
+            "--output",
+            str(tmp_path / "o.json"),
+        ],
+    )
+    with pytest.raises(SystemExit):
+        worker.main()
+
+
 def test_batch_limit_retains_unread_rows_and_followee_for_each_owner(monkeypatch, tmp_path):
     client = Mock()
     client.get_text.side_effect = [

@@ -7,24 +7,32 @@ import json
 import os
 import sqlite3
 import sys
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from itertools import combinations
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+import requests
 from requests import RequestException
 
-from scripts.socials.instagram.public_relationships import USERNAME, collect_public_lists
+from scripts.socials.instagram.public_relationships import (
+    USERNAME,
+    _read_profile,
+    _reported_count,
+    collect_public_lists,
+)
 from scripts.socials.instagram.relationship_checkpoint import open_checkpoint
 from trr_backend.socials.instagram.profile_stages import (
     _fetch_instagram_relationship_rows,
     _local_normalize_social_account_profile_handle,
 )
+from trr_backend.socials.instagram.public_response import PublicRequestClient
 from trr_backend.socials.instagram.request_client import InstagramRequestFailure
 from trr_backend.utils.env import load_env
 
 MAX_RELATIONSHIPS = 5000
+PROFILE_FAILURE_STOP = 2
 
 
 def compare_accounts(accounts: list[str], captures: dict) -> list[dict]:
@@ -66,11 +74,42 @@ def compare_accounts(accounts: list[str], captures: dict) -> list[dict]:
     return results
 
 
-def collect_relationships(accounts: list[str], directions: Iterable[str], config: dict) -> dict:
+def public_profile_reader() -> Callable[[str], dict | None]:
+    """Read profile IDs and exact counts from the signed-out profile page, once per account."""
+    session = requests.Session()
+    session.trust_env = False
+    session.headers["Accept-Language"] = "en-US,en;q=0.9"
+    client = PublicRequestClient(session=session)
+    cache: dict[str, dict | None] = {}
+
+    def read(account: str) -> dict | None:
+        if account not in cache:
+            profile_id, counts, _failure = _read_profile(client, account)
+            user = {"id": profile_id} if profile_id else None
+            if user is not None:
+                for direction, key in (("followers", "follower_count"), ("following", "following_count")):
+                    exact = _reported_count(counts.get(direction))
+                    if exact is not None:
+                        user[key] = exact
+            cache[account] = {"data": {"user": user}} if user else None
+        return cache[account]
+
+    return read
+
+
+def collect_relationships(
+    accounts: list[str],
+    directions: Iterable[str],
+    config: dict,
+    profile_reader: Callable[[str], dict | None] | None = None,
+) -> dict:
     started_at = datetime.now(UTC).isoformat()
     captures: dict[str, dict] = {account: {} for account in accounts}
     unresolved_profiles = set()
     stop_code = None
+    # A signed-out saved session makes every profile lookup fail. Stop before it is resent for each account.
+    any_success = False
+    consecutive_profile_failures = 0
     for direction in directions:
         for account in accounts:
             if stop_code:
@@ -79,18 +118,30 @@ def collect_relationships(accounts: list[str], directions: Iterable[str], config
             if account in unresolved_profiles:
                 captures[account][direction] = {"complete": False, "skipped_after": "missing_profile_id"}
                 continue
+            account_config = dict(config)
+            if profile_reader is not None:
+                known_profile = profile_reader(account)
+                if known_profile:
+                    account_config["known_profile_payload"] = known_profile
             try:
                 rows, meta = _fetch_instagram_relationship_rows(
-                    account_handle=account, direction=direction, config=config
+                    account_handle=account, direction=direction, config=account_config
                 )
             except (RequestException, RuntimeError) as exc:
                 code = getattr(exc, "error_code", "instagram_relationship_request_failed")
                 captures[account][direction] = {"complete": False, "error": code}
                 if code == f"instagram_{direction}_missing_profile_id":
                     unresolved_profiles.add(account)
+                    consecutive_profile_failures += 1
+                    if not any_success and consecutive_profile_failures >= PROFILE_FAILURE_STOP:
+                        stop_code = "profile_lookup_failing_check_saved_session"
+                else:
+                    consecutive_profile_failures = 0
                 if isinstance(exc, InstagramRequestFailure) and (not exc.retryable or exc.status_code == 429):
                     stop_code = code
                 continue
+            any_success = True
+            consecutive_profile_failures = 0
             captures[account][direction] = {
                 "observed_at": datetime.now(UTC).isoformat(),
                 "profile_id": meta["profile_id"],
@@ -144,8 +195,8 @@ def main() -> int:
 
     if bool(args.accounts) == bool(args.input):
         parser.error("Enter account usernames or supply --input.")
-    if args.provider == "native" and (args.input or args.checkpoint):
-        parser.error("--input and --checkpoint require the public provider.")
+    if args.provider == "native" and args.checkpoint:
+        parser.error("--checkpoint requires the public provider.")
     if args.output.exists() or not args.output.parent.is_dir():
         parser.error("--output must name a new file in an existing directory")
     try:
@@ -167,7 +218,9 @@ def main() -> int:
     try:
         if args.provider == "native":
             load_env()
-            result = collect_relationships(accounts, directions, limits | {"delay_seconds": 1})
+            result = {"provider": "native"} | collect_relationships(
+                accounts, directions, limits | {"delay_seconds": 1}, profile_reader=public_profile_reader()
+            )
         else:
             checkpoint_path = args.checkpoint or args.output.with_name(f"{args.output.name}.checkpoint")
             output_path = args.output.resolve()
