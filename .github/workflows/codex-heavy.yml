@@ -1,0 +1,128 @@
+# Install unchanged on the default branch and on each eligible published ref.
+# No push/PR triggers. The caller checks free compute and cache limits first.
+name: Codex verification
+run-name: Codex ${{ inputs.task }} ${{ inputs.revision }}
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        required: true
+        type: string
+        description: Published commit SHA at the tip of this branch
+      task:
+        required: true
+        type: choice
+        options:
+          - npm-typecheck
+          - npm-lint
+          - npm-test
+          - npm-build
+          - pnpm-typecheck
+          - pnpm-lint
+          - pnpm-test
+          - pnpm-test-ci
+          - pnpm-build
+          - web-typecheck
+          - web-lint
+          - web-test
+          - web-test-ci
+          - web-build
+          - pytest
+          - pytest-api
+          - pytest-offline
+          - docker
+permissions:
+  contents: read
+concurrency:
+  group: codex-verification-${{ github.sha }}-${{ inputs.task }}
+  cancel-in-progress: false
+jobs:
+  verify:
+    # Do not consume paid private runner time, even if visibility changed.
+    if: github.event.repository.visibility == 'public' && github.ref_type == 'branch' && github.sha == inputs.revision
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      TASK: ${{ inputs.task }}
+      NEXT_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check revision and task
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          case "$TASK" in
+            npm-typecheck|npm-lint|npm-test|npm-build|pnpm-typecheck|pnpm-lint|pnpm-test|pnpm-test-ci|pnpm-build|web-typecheck|web-lint|web-test|web-test-ci|web-build|pytest|pytest-api|pytest-offline|docker) ;;
+            *) exit 2 ;;
+          esac
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        if: startsWith(inputs.task, 'npm-') || startsWith(inputs.task, 'pnpm-') || startsWith(inputs.task, 'web-')
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        if: startsWith(inputs.task, 'pytest')
+        with:
+          python-version: '3.11'
+      - name: Prepare pinned package manager
+        if: startsWith(inputs.task, 'npm-') || startsWith(inputs.task, 'pnpm-') || startsWith(inputs.task, 'web-')
+        run: |
+          manager=$(node -p 'require("./package.json").packageManager || ""')
+          if [[ "$TASK" == npm-* && -z "$manager" ]]; then exit 0; fi
+          [[ "$manager" =~ ^(npm|pnpm)@[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          npm install --global --ignore-scripts "$manager"
+      - name: Cache downloads only
+        if: inputs.task != 'docker'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          key: codex-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package.json', 'package-lock.json', 'pnpm-lock.yaml', 'requirements*.txt') }}
+          path: |
+            ~/.npm/_cacache
+            ~/.cache/pip
+            ~/.codex-pnpm-store
+      - name: Install and verify
+        run: |
+          case "$TASK" in
+            npm-*)
+              npm ci --no-audit --no-fund
+              npm run "${TASK#npm-}" ;;
+            pnpm-*|web-*)
+              pnpm install --frozen-lockfile --store-dir "$HOME/.codex-pnpm-store"
+              if [[ "$TASK" == web-* ]]; then cd apps/web; fi
+              script=${TASK#*-}
+              if [[ "$script" == test-ci ]]; then script=test:ci; fi
+              pnpm run "$script" ;;
+            pytest*)
+              requirements=requirements.txt
+              if [[ -f requirements.lock.txt ]]; then requirements=requirements.lock.txt; fi
+              python -m pip install -r "$requirements"
+              case "$TASK" in
+                pytest) python -m pytest -q ;;
+                pytest-api) python -m pytest tests/api -q ;;
+                pytest-offline) python -m pytest tests -q --durations=20 -m "not browser and not vision and not live" ;;
+              esac ;;
+            docker) docker build . ;;
+            *) exit 2 ;;
+          esac
+      - name: Record verification
+        if: always()
+        env:
+          RESULT: ${{ job.status }}
+        run: |
+          printf 'Revision %s | Run %s | Attempt %s | Result %s\n' \
+            "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$RESULT" >> "$GITHUB_STEP_SUMMARY"
+          # A small, public receipt only. No source files, logs or build trees.
+          jq -n --arg sha "$GITHUB_SHA" --arg task "$TASK" --arg status "$RESULT" \
+            --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
+            '{sha:$sha, task:$task, status:$status, run:$run, attempt:$attempt}' \
+            > "$RUNNER_TEMP/codex-verification.json"
+      - name: Keep the public verification receipt for one day
+        if: always() && github.event.repository.visibility == 'public'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: codex-verification-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/codex-verification.json
+          retention-days: 1
+          if-no-files-found: error
