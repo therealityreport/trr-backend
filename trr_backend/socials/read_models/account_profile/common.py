@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from trr_backend.socials.instagram import comment_counts as _comment_counts
+from trr_backend.socials.instagram.comment_metric_observations import comment_source_count_sql
 from trr_backend.socials.provider_registry import (
     LateNamespaceProvider,
     publish_mapping_slot,
@@ -1919,7 +1920,9 @@ def _social_account_profile_post_item(
 
 
 def _instagram_comment_active_sql(comment_alias: str, lifecycle_supported: bool) -> str:
-    return f"and {comment_alias}.is_missing = false" if lifecycle_supported else ""
+    active = f"and {comment_alias}.is_missing = false" if lifecycle_supported else ""
+    snapshot_type = _comment_counts.comment_source_snapshot_type_sql(comment_alias, typed_column=False)
+    return f"{active} and {snapshot_type} is distinct from 'listing_inline_sample'"
 
 
 def _instagram_top_level_comment_sql(comment_alias: str) -> str:
@@ -2954,7 +2957,11 @@ def get_social_account_profile_comments(
                     thread_search_params = [*parent_search_params, *reply_search_params]
                 breakdown_active_condition = "bc.is_missing is not true" if lifecycle_supported else "true"
                 breakdown_missing_condition = "bc.is_missing is true" if lifecycle_supported else "false"
-                breakdown_fb_crosspost_condition = "coalesce(to_jsonb(bc) ->> 'phase', '') = 'fb_crosspost'"
+                breakdown_snapshot_type = _comment_counts.comment_source_snapshot_type_sql("bc", typed_column=False)
+                breakdown_excluded_condition = f"""
+                            ({breakdown_snapshot_type} in ('fb_crosspost', 'listing_inline_sample')
+                             or coalesce(to_jsonb(bc) ->> 'phase', '') = 'fb_crosspost')
+                            """
                 breakdown_parent_external_expr = (
                     "nullif(coalesce(to_jsonb(bc) ->> 'parent_comment_external_id', ''), '')"
                 )
@@ -2989,12 +2996,12 @@ def get_social_account_profile_comments(
                             {breakdown_facebook_comments_expr}::bigint as breakdown_facebook_comments,
                             count(bc.id) filter (
                               where {breakdown_active_condition}
-                                and not ({breakdown_fb_crosspost_condition})
+                                and not {breakdown_excluded_condition}
                                 and not {breakdown_reply_condition}
                             )::bigint as breakdown_saved_parent_comments,
                             count(bc.id) filter (
                               where {breakdown_active_condition}
-                                and not ({breakdown_fb_crosspost_condition})
+                                and not {breakdown_excluded_condition}
                                 and {breakdown_reply_condition}
                             )::bigint as breakdown_saved_child_replies,
                             coalesce(sum(
@@ -3008,12 +3015,12 @@ def get_social_account_profile_comments(
                               )
                             ) filter (
                               where {breakdown_active_condition}
-                                and not ({breakdown_fb_crosspost_condition})
+                                and not {breakdown_excluded_condition}
                                 and not {breakdown_reply_condition}
                             ), 0)::bigint as breakdown_expected_child_replies,
                             count(bc.id) filter (
                               where {breakdown_missing_condition}
-                                and not ({breakdown_fb_crosspost_condition})
+                                and not {breakdown_excluded_condition}
                             )::bigint
                               as breakdown_classified_missing_comments,
                             p.fb_comment_count,
@@ -3108,8 +3115,8 @@ def get_social_account_profile_comments(
                               else null
                             end as author_is_verified,
                             c.text,
-                            c.likes,
-                            coalesce(c.reply_count, 0) as replies_count,
+                            {comment_source_count_sql("c", "likes")} as likes,
+                            {comment_source_count_sql("c", "reply_count")} as replies_count,
                             coalesce(to_jsonb(c) -> 'media_urls', '[]'::jsonb) as media_urls,
                             coalesce(to_jsonb(c) -> 'hosted_media_urls', '[]'::jsonb) as hosted_media_urls,
                             c.is_reply,
@@ -3187,8 +3194,8 @@ def get_social_account_profile_comments(
                               else null
                             end as author_is_verified,
                             reply.text,
-                            reply.likes,
-                            coalesce(reply.reply_count, 0) as replies_count,
+                            {comment_source_count_sql("reply", "likes")} as likes,
+                            {comment_source_count_sql("reply", "reply_count")} as replies_count,
                             coalesce(to_jsonb(reply) -> 'media_urls', '[]'::jsonb) as media_urls,
                             coalesce(to_jsonb(reply) -> 'hosted_media_urls', '[]'::jsonb) as hosted_media_urls,
                             reply.is_reply,
@@ -3424,8 +3431,8 @@ def get_social_account_profile_comments(
                               else null
                             end as author_is_verified,
                             c.text,
-                            c.likes,
-                            coalesce(c.reply_count, 0) as replies_count,
+                            {comment_source_count_sql("c", "likes")} as likes,
+                            {comment_source_count_sql("c", "reply_count")} as replies_count,
                             coalesce(to_jsonb(c) -> 'media_urls', '[]'::jsonb) as media_urls,
                             coalesce(to_jsonb(c) -> 'hosted_media_urls', '[]'::jsonb) as hosted_media_urls,
                             c.is_reply,

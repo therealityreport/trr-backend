@@ -13,7 +13,7 @@ from psycopg2.extras import RealDictCursor
 
 from trr_backend.ingestion.callable_attributes import with_attributes
 from trr_backend.ingestion.command_service import CommandService, ServiceUnavailableError
-from trr_backend.ingestion.domain import Conflict, RunIntent, SourceProfile
+from trr_backend.ingestion.domain import Conflict, RunIntent, SourceProfile, Stage
 from trr_backend.ingestion.queries import Queries
 from trr_backend.ingestion.validation_gate import ValidationStore as Store
 
@@ -677,7 +677,11 @@ def _details(context, owned):
     if _source_profile(context).access_mode == "public":
         from trr_backend.ingestion.public_transport import PublicDetailSource
 
-        return PublicDetailSource(shortcode=owned["target_key"], **_public_source_parts(context, owned))
+        return PublicDetailSource(
+            shortcode=owned["target_key"],
+            expected_media_id=(context.get("post") or {}).get("media_id"),
+            **_public_source_parts(context, owned),
+        )
     credentials = _credentials(owned["account"])
     store = _worker_store(context)
     return DetailSource(
@@ -696,7 +700,11 @@ def _comments(context, owned):
     if _source_profile(context).access_mode == "public":
         from trr_backend.ingestion.comment_transport import PublicRelayCommentSource
 
-        source = PublicRelayCommentSource(expected_count=context["post"]["comments_count"])
+        selected_post = Stage.DETAILS in RunIntent.from_payload(context["run"]["intent"]).selected_tasks
+        source = PublicRelayCommentSource(
+            expected_count=None if selected_post else context["post"]["comments_count"],
+            observe_selected_post=selected_post,
+        )
         return _gate_source(
             source, context, owned, {"raw_cookies": {}}, failure_code="comment_fetch_failed", public_only=True
         )

@@ -164,9 +164,12 @@ def _canonical_shortfall_priority(row, saved_counts):
 
 def _active_saved_counts(cur, shortcodes):
     """Rank recovery candidates using current canonical rows, not scan proof."""
+    from trr_backend.socials.instagram.comment_counts import comment_source_snapshot_type_sql
+
     cur.execute(
-        """select p.shortcode, count(distinct c.comment_id) filter
-        (where not c.is_missing and c.deleted_at is null) as active_saved_ids
+        f"""select p.shortcode, count(distinct c.comment_id) filter
+        (where not c.is_missing and c.deleted_at is null
+        and {comment_source_snapshot_type_sql("c")} <> 'listing_inline_sample') as active_saved_ids
         from social.instagram_posts p left join social.instagram_comments c on c.post_id=p.id
         where p.shortcode=any(%s::text[]) group by p.shortcode""",
         (list(shortcodes),),

@@ -460,3 +460,11 @@ alter table social.instagram_comments add unique (post_id,comment_id);
 alter table social.social_post_entities drop constraint social_post_entities_entity_type_check;
 alter table social.social_post_entities add check (entity_type in
  ('hashtag','mention','collaborator','tagged_user','location','sound','thread','flair','url','external_id'));
+
+-- Post details and decoded file tags inherit the service-only payload table's grants.
+alter table social.instagram_posts
+  add column if not exists fb_play_count bigint check (fb_play_count >= 0);
+
+alter table social.instagram_post_payloads
+  add column if not exists post_details jsonb not null default '{}'::jsonb,
+  add column if not exists file_metadata jsonb not null default '{}'::jsonb;

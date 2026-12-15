@@ -159,11 +159,14 @@ class Worker:
             if not target:
                 raise LostOwnership("Reservation is no longer current")
             post = None
-            if owned["stage"] == Stage.COMMENTS:
+            public_detail = (
+                owned["stage"] == Stage.DETAILS
+                and RunIntent.from_payload(run["intent"]).effective_source_profile.access_mode == "public"
+            )
+            if public_detail or owned["stage"] == Stage.COMMENTS:
+                columns = "id, media_id" if public_detail else "id, comments_count"
                 post = _row(
-                    cur,
-                    "select id,comments_count from social.instagram_posts where shortcode=%s",
-                    (owned["target_key"],),
+                    cur, f"select {columns} from social.instagram_posts where shortcode=%s", (owned["target_key"],)
                 )
             return {"run": run, "target": target, "post": post}
 

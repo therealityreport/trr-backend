@@ -45,28 +45,6 @@ def _evaluation_clock(value: Any) -> datetime:
     return current
 
 
-def _source_node(raw: Mapping[str, Any]) -> Mapping[str, Any]:
-    items = raw.get("items")
-    if isinstance(items, list) and items and isinstance(items[0], Mapping):
-        return items[0]
-    for outer in (raw.get("data"), raw.get("graphql")):
-        if isinstance(outer, Mapping):
-            for key in ("xdt_shortcode_media", "shortcode_media"):
-                if isinstance(outer.get(key), Mapping):
-                    return outer[key]
-    return raw
-
-
-def _metric(node: Mapping[str, Any], *keys: str) -> bool:
-    for key in keys:
-        value = node.get(key)
-        if isinstance(value, Mapping):
-            value = value.get("count")
-        if type(value) is int and value >= 0:
-            return True
-    return False
-
-
 def detail_eligibility(
     *,
     post: Mapping[str, Any] | None,
@@ -101,46 +79,16 @@ def detail_eligibility(
         type(proof.get("version")) is not int
         or proof["version"] != intent.policy_version
         or type(proof.get("coverage_version")) is not int
-        or proof["coverage_version"] != 2
+        or proof["coverage_version"] != 3
         or proof.get("source") != "instagram_response"
-        or any(
-            proof.get(key) is not True
-            for key in ("caption_present", "likes_present", "comments_present", "media_complete")
-        )
+        or proof.get("surface") != "permalink"
+        or proof.get("media_complete") is not True
+        or not post.get("shortcode")
+        or proof.get("shortcode") != post["shortcode"]
+        or not post.get("media_id")
+        or str(proof.get("media_id")) != str(post["media_id"]).split("_")[0]
     ):
         return DetailCacheDecision(False, "detail_coverage_incomplete")
-    node = _source_node(raw)
-    if any(
-        str(node.get(key) or "").lower() in {"true", "1", "yes", "on"}
-        for key in (
-            "like_and_view_counts_disabled",
-            "hide_like_and_view_counts",
-            "like_count_hidden",
-            "likes_hidden",
-            "comment_count_hidden",
-            "comments_count_hidden",
-        )
-    ):
-        return DetailCacheDecision(False, "source_metrics_unknown")
-    if (
-        not _metric(
-            node, "like_count", "likesCount", "likes_count", "likes", "edge_liked_by", "edge_media_preview_like"
-        )
-        or not _metric(
-            node,
-            "comment_count",
-            "commentsCount",
-            "comments_count",
-            "comments",
-            "edge_media_to_comment",
-            "edge_media_to_parent_comment",
-        )
-        or type(post.get("likes")) is not int
-        or post["likes"] < 0
-        or type(post.get("comments_count")) is not int
-        or post["comments_count"] < 0
-    ):
-        return DetailCacheDecision(False, "source_metrics_unknown")
     media_count, media = proof.get("media_count"), post.get("media_urls")
     if (
         type(media_count) is not int
@@ -230,7 +178,9 @@ class DetailCache:
                 (account, f"instagram:post:{card.shortcode}", decision.observed_at, run_id),
             )
             for retained in cur.fetchall():
-                reference = _evidence_reference(retained, target_key=card.shortcode, now=current)
+                reference = _evidence_reference(
+                    retained, target_key=card.shortcode, media_id=row["post"]["media_id"], now=current
+                )
                 if reference is None:
                     continue
                 reference.update(stage=retained["stage"], target_key=retained["target_key"])
@@ -308,7 +258,9 @@ class DetailCache:
                 (account, target_key, ordered, f"instagram:post:{target_key}", decision.observed_at, run_id),
             )
             for retained in cur.fetchall():
-                reference = _evidence_reference(retained, target_key=target_key, now=current)
+                reference = _evidence_reference(
+                    retained, target_key=target_key, media_id=row["post"]["media_id"], now=current
+                )
                 if reference:
                     if ordered:
                         reference.update(stage=retained["stage"], target_key=retained["target_key"])
@@ -319,10 +271,12 @@ class DetailCache:
                         decision.canonical_identity,
                         reference,
                     )
-            return decision
+            return DetailCacheDecision(False, "permalink_evidence_missing")
 
 
-def _evidence_reference(row: Mapping[str, Any], *, target_key: str, now: datetime) -> dict[str, Any] | None:
+def _evidence_reference(
+    row: Mapping[str, Any], *, target_key: str, media_id: str, now: datetime
+) -> dict[str, Any] | None:
     if row.get("source_identity") != f"instagram:post:{target_key}":
         return None
     try:
@@ -336,7 +290,13 @@ def _evidence_reference(row: Mapping[str, Any], *, target_key: str, now: datetim
         )
         if _time(row.get("expires_at")) != evidence.expires_at:
             return None
-        evidence.read(now=now, pinned=row["source_run_state"] != "completed")
+        from trr_backend.socials.instagram.permalink_metadata import permalink_media_matches
+        from trr_backend.socials.instagram.post_normalizer import normalize_instagram_post
+
+        payload = evidence.read(now=now, pinned=row["source_run_state"] != "completed")
+        post = normalize_instagram_post(payload)
+        if not permalink_media_matches(post.raw_data, target_key, expected_media_id=media_id):
+            return None
     except (KeyError, TypeError, ValueError, ReplayUnavailable):
         return None
     return {

@@ -299,7 +299,7 @@ def test_native_identity_or_asset_mismatch_retains_evidence_without_guessing(cha
             "image.png", "different.png"
         )
     else:
-        payload["items"][0].pop("like_count")
+        payload["items"][0]["carousel_media"].pop()
 
     def factory(**kwargs):
         def fetch(**callbacks):

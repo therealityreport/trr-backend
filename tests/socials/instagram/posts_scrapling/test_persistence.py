@@ -661,7 +661,7 @@ def test_persist_instagram_posts_merges_existing_reverse_diagnostics_under_row_l
     assert [query_conn for _query, query_conn in captured_queries] == [fake_conn, fake_conn]
 
 
-def test_persist_instagram_posts_persists_inline_comment_samples(
+def test_persist_instagram_posts_keeps_inline_samples_in_post_preview_only(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from trr_backend.db import pg
@@ -674,7 +674,6 @@ def test_persist_instagram_posts_persists_inline_comment_samples(
         del label
         yield object()
 
-    captured_comment_batches: list[tuple[str, list[Any]]] = []
     captured_updates: list[dict[str, Any]] = []
     fake_context = object()
 
@@ -684,18 +683,18 @@ def test_persist_instagram_posts_persists_inline_comment_samples(
     def _fake_batch_upsert(_context, *, job_id, account, posts, conn):  # noqa: ANN001
         del _context, job_id, account, conn
         assert [post.shortcode for post in posts] == ["INLINE123", "INLINE456"]
+        first, second = [post.to_dict() for post in posts]
+        assert first["latestComments"][0]["id"] == "latest-1"
+        assert first["latestComments"][0]["ownerFullName"] == "Viewer Name"
+        assert first["firstComment"]["id"] == "first-1"
+        assert second["latestComments"][0]["id"] == "latest-2"
         return [
             {"id": "post-1", "shortcode": "INLINE123"},
             {"id": "post-2", "shortcode": "INLINE456"},
         ]
 
     def _fake_batch_comments(_context, **kwargs):  # noqa: ANN001
-        assert _context is fake_context
-        assert kwargs["run_id"] == "run-1"
-        assert kwargs["job_id"] == "job-1"
-        assert kwargs["enable_media_followups"] is False
-        captured_comment_batches.append((kwargs["post_id"], list(kwargs["comments"])))
-        return len(kwargs["comments"])
+        pytest.fail("Listing previews must not enter the full comments writer")
 
     def _fake_fetch_one(sql, params, **kwargs):  # noqa: ANN001
         del kwargs
@@ -755,14 +754,5 @@ def test_persist_instagram_posts_persists_inline_comment_samples(
     )
 
     assert result.posts_upserted == 2
-    assert [post_id for post_id, _comments in captured_comment_batches] == ["post-1", "post-2"]
-    captured_comments = [comment for _post_id, comments in captured_comment_batches for comment in comments]
-    assert [comment.comment_id for comment in captured_comments] == ["latest-1", "first-1", "latest-2"]
-    assert [comment.source_snapshot_type for comment in captured_comments] == [
-        "listing_inline_sample",
-        "listing_inline_sample",
-        "listing_inline_sample",
-    ]
-    assert captured_comments[0].owner_full_name == "Viewer Name"
-    assert captured_updates[-1]["posts_scrapling_persist_diagnostics"]["inline_comments_upserted"] == 3
+    assert captured_updates[-1]["posts_scrapling_persist_diagnostics"]["inline_comments_upserted"] == 0
     assert captured_updates[-1]["posts_scrapling_persist_diagnostics"]["inline_comments_skipped"] == 0

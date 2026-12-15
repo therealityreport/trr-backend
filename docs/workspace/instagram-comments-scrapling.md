@@ -71,6 +71,11 @@ the Instagram post URL. Preview and launch check for a saved post or catalog
 entry associated with the requested account. An unresolved target returns HTTP
 400 with `SOCIAL_ACCOUNT_COMMENTS_POST_NOT_FOUND`.
 
+When a bounded public single-post scrape reaches Instagram's sign-in redirect
+before it fetches any comments, the job stops with
+`instagram_comments_public_recovery_pending` and records `login_required`.
+The worker preserves existing rows and leaves recovery to an explicit launch.
+
 ### Single-post timing
 
 - Join Modal dispatch, claim, and exit logs by job ID. Compare dispatch to
@@ -430,3 +435,12 @@ All three sections must pass before merge.
   `/social/` (only the comments tab was migrated; see the Locked
   Decisions in the fix plan).
 - Second scheduler / second queue table.
+
+### Facebook counts on public single-post runs
+
+The worker reads the target media’s `fb_comment_count` first. When that field
+is absent after a successful fetch, it can inspect the public comment panel once.
+A Facebook notice supplies a source and observation time for the existing
+**Facebook comments shown on Instagram** metric. A missing notice preserves
+the last known observation. Instagram comment inventory and hidden-thread
+inspection are tracked independently.

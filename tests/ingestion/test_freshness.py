@@ -27,7 +27,10 @@ FIXTURES = ROOT / "tests/fixtures/ingestion"
 def inputs():
     proof = {
         "version": 1,
-        "coverage_version": 2,
+        "coverage_version": 3,
+        "surface": "permalink",
+        "shortcode": "Short1",
+        "media_id": "100001",
         "source": "instagram_response",
         "observed_at": OBSERVED.isoformat(),
         "caption_present": True,
@@ -40,6 +43,7 @@ def inputs():
         "post": {
             "id": "post1",
             "shortcode": "Short1",
+            "media_id": "100001",
             "source_account": "bravotv",
             "likes": 0,
             "comments_count": 0,
@@ -60,8 +64,8 @@ def test_complete_zero_count_snapshot_qualifies_with_original_observation():
     assert result.evidence_reference is None
 
 
-@pytest.mark.parametrize("flag", ["caption_present", "likes_present", "comments_present", "media_complete"])
-def test_unknown_or_partial_source_coverage_is_never_cached(flag):
+def test_partial_media_is_never_cached():
+    flag = "media_complete"
     values = inputs()
     values["post"]["raw_data"]["detail_snapshot"][flag] = False
     assert not detail_eligibility(**values).eligible
@@ -108,16 +112,16 @@ def test_sidecar_is_authoritative_and_scraped_or_view_clocks_do_not_refresh_cove
 def test_database_default_zero_cannot_replace_unknown_source_metric(field):
     values = inputs()
     values["post"]["raw_data"].pop(field)
-    assert detail_eligibility(**values).reason == "source_metrics_unknown"
+    assert detail_eligibility(**values).eligible  # A missing optional count does not invalidate a permalink capture.
 
 
 def test_hidden_and_boolean_metrics_are_unknown():
     values = inputs()
     values["post"]["raw_data"]["likes"] = True
-    assert not detail_eligibility(**values).eligible
+    assert detail_eligibility(**values).eligible
     values = inputs()
     values["post"]["raw_data"]["likes_hidden"] = True
-    assert not detail_eligibility(**values).eligible
+    assert detail_eligibility(**values).eligible
 
 
 def test_force_identity_and_mapping_are_respected():
@@ -143,12 +147,12 @@ def test_clock_offsets_and_naive_utc_follow_domain_semantics():
     assert detail_eligibility(**values).observed_at == OBSERVED
 
 
-def test_nested_native_metrics_qualify_and_hidden_native_metrics_override_projection():
+def test_nested_native_metrics_qualify_even_if_source_later_hides_metrics():
     values = inputs()
     values["post"]["raw_data"].update(items=[{"like_count": 0, "comment_count": 0}])
     assert detail_eligibility(**values).eligible
     values["post"]["raw_data"]["items"][0]["like_count_hidden"] = True
-    assert not detail_eligibility(**values).eligible
+    assert detail_eligibility(**values).eligible
 
 
 @pytest.fixture(scope="module")
@@ -265,7 +269,7 @@ def seed(database):
     payload.update(shortcode=shortcode, username="bravotv", likes=0, comments=0)
     payload["owner_detail"]["username"] = "bravotv"
     payload["detail_snapshot"] = inputs()["post"]["raw_data"]["detail_snapshot"]
-    payload["detail_snapshot"]["media_count"] = 2
+    payload["detail_snapshot"].update(media_count=2, shortcode=shortcode, media_id=payload["pk"])
     captured = Evidence.capture(
         source_identity=f"instagram:post:{shortcode}",
         captured_at=OBSERVED,
@@ -315,7 +319,7 @@ def test_corrupt_evidence_is_not_returned_as_valid_reference(database):
             "update social.instagram_ingestion_evidence set content_hash='corrupt' where evidence_id=%s", (evidence_id,)
         )
     result = cache.lookup(current["run_id"], "bravotv", target_key=shortcode, now=NOW)
-    assert result.eligible and result.evidence_reference is None
+    assert not result.eligible and result.reason == "permalink_evidence_missing"
 
 
 def test_cached_target_receipt_uses_original_observation_without_new_source_evidence(database):

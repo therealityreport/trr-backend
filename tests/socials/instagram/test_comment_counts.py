@@ -54,15 +54,16 @@ def test_omission_preserves_timestamp_and_conflicts_retain_previous_evidence():
     assert changed["comment_count_observation_conflicts"][0]["value"] == 5
 
 
-def test_facebook_zero_is_observed_threads_stays_unknown_and_difference_is_signed():
+@pytest.mark.parametrize("field", ["fb_comment_count", "fbCommentCount"])
+def test_facebook_zero_is_observed_threads_stays_unknown_and_difference_is_signed(field):
     inventory = dict.fromkeys(counts.INVENTORY_FIELDS, 0) | {"instagram_saved_count": 8}
     contract = counts.build_comment_counts(
-        {"raw_data": detail({"comment_count": 3, "fb_comment_count": 0, "threads_comment_count": 14})}, inventory
+        {"raw_data": detail({"comment_count": 3, field: 0, "threads_comment_count": 14})}, inventory
     )
     assert contract["facebook_count_observed_on_instagram"] == 0
     assert contract["threads_count_observed_on_instagram"] is None
     assert contract["post_minus_saved_difference"] == -5
-    assert contract["observations"]["facebook_count_observed_on_instagram"]["source_field"] == "fb_comment_count"
+    assert contract["observations"]["facebook_count_observed_on_instagram"]["source_field"] == field
     assert counts.InstagramCommentCounts.model_validate(contract)
 
 
@@ -92,7 +93,7 @@ def test_canonical_inventory_success_zero_and_unavailable_are_distinct(monkeypat
     assert "count(*) filter" in sql
     assert "c.*" not in sql
     assert "to_jsonb" not in sql
-    assert "<> 'fb_crosspost'" in sql
+    assert "not in ('fb_crosspost', 'listing_inline_sample')" in sql
     assert "is_missing is not true" in sql
 
     def failed(*args, **kwargs):
@@ -144,7 +145,7 @@ def test_new_sql_filters_use_observation_presence_and_preserve_old_semantics():
         comment_filter="count_difference", reported_comments_sql=reported, saved_comments_sql=saved
     )
     assert "count(*)" in difference
-    assert "<> 'fb_crosspost'" in difference
+    assert "not in ('fb_crosspost', 'listing_inline_sample')" in difference
     for direction in ("asc", "desc"):
         order = repo._comments_only_profile_order_by_sql(sort_by="count_difference", sort_dir=direction)
         assert f"{direction} nulls last" in order
@@ -377,3 +378,18 @@ def test_canonical_pages_and_summary_use_shared_owner_and_collaborator_membershi
         assert "owner_username" in sql and "collaborators_detail" in sql
         assert params[:4] == ["bravotv"] * 4
         assert sql.count("%s") == len(params)
+
+
+def test_facebook_panel_observation_retains_source_date_and_explicit_zero():
+    observation = counts._observation(0, "facebook_comments_notice", {}, observed_at="2026-11-29T15:00:00Z")
+    field = "facebook_count_observed_on_instagram"
+    raw = {counts.OBSERVATION_KEY: {field: observation}}
+    omitted = counts.merge_observations({}, raw, observed_at="2026-11-30T15:00:00Z")
+    result = counts.build_comment_counts({"raw_data": omitted})
+    assert result[field] == 0
+    assert result["observations"][field]["source_surface"] == "instagram_public_comment_panel"
+    assert result["observations"][field]["observed_at"] == "2026-11-29T15:00:00Z"
+    assert result["observations"][field]["observed_in_latest_response"] is False
+    assert result["instagram_saved_count"] is None
+    wrong_surface = {**observation, "source_surface": "instagram_media_response"}
+    assert counts.observations_from_raw({counts.OBSERVATION_KEY: {field: wrong_surface}})[field]["value"] is None

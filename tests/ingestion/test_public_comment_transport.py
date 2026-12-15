@@ -278,7 +278,7 @@ def test_fresh_public_parent_uses_largest_native_reply_count(database, monkeypat
     assert {row["comment_id"] for row in saved} == {"p", "r"}
 
 
-def setup(database, *, seed_missing=False, bounded=False):
+def setup(database, *, seed_missing=False, bounded=False, selected_details=False):
     """Reuse canonical fixtures while freezing a public run at creation."""
     from uuid import uuid4
 
@@ -286,7 +286,7 @@ def setup(database, *, seed_missing=False, bounded=False):
     run = store.start(
         RunIntent(
             account="bravotv",
-            selected_tasks=(Stage.COMMENTS,),
+            selected_tasks=(Stage.DETAILS, Stage.COMMENTS) if selected_details else (Stage.COMMENTS,),
             source_profile=SourceProfile.for_mode("public"),
             **(
                 {
@@ -340,6 +340,134 @@ def setup(database, *, seed_missing=False, bounded=False):
             "post_id": post_id,
         },
     )
+
+
+@pytest.mark.parametrize("selected, visible", [(True, True), (True, False), (False, True)])
+def test_worker_persists_only_selected_public_permalink_counts(
+    database, fresh_public_lanes, monkeypatch, selected, visible
+):
+    from trr_backend.ingestion import comment_transport, composition
+    from trr_backend.ingestion.worker import Worker
+    from trr_backend.socials.instagram.comment_counts import build_comment_counts
+
+    store, tx, args = setup(database, selected_details=selected)
+    shortcode = args["target_key"]
+    media_id = maintained._shortcode_to_media_id(shortcode)
+    calls = []
+
+    def handler(request):
+        if request.method == "GET":
+            calls.append("bootstrap")
+            native = {
+                "code": shortcode,
+                "pk": media_id,
+                "user": {"username": "bravotv"},
+                "caption": {"text": "Synthetic response"},
+                "comment_count": 0,
+                "comment_count_hidden": not visible,
+                **({"fbCommentCount": 0} if visible else {}),
+            }
+            different_post = {**native, "pk": "42", "fbCommentCount": 13}
+            relay = {"data": {"xdt_api__v1__media__shortcode__web_info": {"items": [native, different_post]}}}
+            return httpx.Response(
+                200,
+                text='"LSD",[],{"token":"ephemeral-fixture-lsd"}'
+                f'<script type="application/json" data-sjs>{json.dumps(relay)}</script>',
+            )
+        calls.append("parents")
+        return httpx.Response(200, json=page([]))
+
+    fetch, _ = source(monkeypatch, handler, expected=None)
+    real_factory = comment_transport.PublicRelayCommentSource
+    monkeypatch.setattr(
+        comment_transport, "PublicRelayCommentSource", lambda **kw: real_factory(**kw, fetcher_factory=fetch._factory)
+    )
+    monkeypatch.setattr(composition, "_worker_store", lambda context: store)
+    monkeypatch.setattr(
+        maintained.InstagramCommentsScraplingFetcher,
+        "_observe_public_facebook_panel",
+        lambda *a, **kw: pytest.fail("Strict public comments started an independent browser panel"),
+    )
+
+    def details(_context, _owned):
+        def detail(*, check_cancelled, on_request, source_observer):
+            node = {
+                "shortcode": shortcode,
+                "pk": media_id,
+                "user": {"username": "bravotv"},
+                "caption": {"text": "Details receipt"},
+                "display_url": "https://cdn.example/detail.jpg",
+                "media_type": 1,
+            }
+            check_cancelled()
+            on_request()
+            source_observer("details", node)
+            return node
+
+        return detail
+
+    def unexpected_stage(*args, **kwargs):
+        pytest.fail("The selected stages must use only Post Details and Comments")
+
+    worker = Worker(
+        store,
+        listing_source=unexpected_stage,
+        detail_source=details,
+        comment_source=composition._comments,
+        media_loader=unexpected_stage,
+        media_storage=unexpected_stage,
+    )
+    reservation = {key: value for key, value in args.items() if key != "post_id"}
+    if selected:
+        store.discover(
+            args["run_id"],
+            args["account"],
+            generation=1,
+            stage=Stage.DETAILS,
+            target_keys=[shortcode],
+            max_attempts=3,
+            cursor_state={},
+            expected_cursor_state={},
+            page_id="details",
+            seal=True,
+        )
+        detail_reservation = store.reserve(
+            args["run_id"], args["account"], generation=1, stage=Stage.DETAILS, target_key=shortcode
+        )
+        assert (
+            worker.execute({**reservation, "stage": Stage.DETAILS, "owner_token": detail_reservation["owner_token"]})[
+                "outcome"
+            ]
+            == "committed"
+        )
+    else:
+        with tx() as conn, conn.cursor() as cur:
+            cur.execute("update social.instagram_posts set comments_count=0 where id=%s", (args["post_id"],))
+
+    result = worker.execute({**reservation, "stage": Stage.COMMENTS})
+    assert calls == ["bootstrap", "parents"]
+    assert result["outcome"] == ("unresolved" if selected and not visible else "committed")
+    row = existing.query(tx, "select raw_data from social.instagram_posts where id=%s", (args["post_id"],))[0]
+    counts = build_comment_counts(row)
+    assert counts["post_reported_count"] == (0 if selected and visible else None)
+    assert counts["facebook_count_observed_on_instagram"] == (0 if selected and visible else None)
+    evidence = existing.query(
+        tx,
+        "select payload from social.instagram_ingestion_evidence where run_id=%s and parser_version=%s",
+        (args["run_id"], "instagram-public-post-counts-v1"),
+    )
+    assert [json.loads(item["payload"]) for item in evidence] == (
+        [{"shortcode": shortcode, "pk": media_id, "comment_count": 0, "fbCommentCount": 0}]
+        if selected and visible
+        else []
+    )
+    receipts = existing.query(
+        tx, "select stage from social.instagram_ingestion_receipts where run_id=%s", (args["run_id"],)
+    )
+    expected_receipts = {Stage.DETAILS.value} if selected else set()
+    if not selected or visible:
+        expected_receipts.add(Stage.COMMENTS.value)
+    assert {item["stage"] for item in receipts} == expected_receipts
 
 
 @pytest.mark.parametrize("crash_phase,cancel", [("top_tail", False), ("child_tail", True)])

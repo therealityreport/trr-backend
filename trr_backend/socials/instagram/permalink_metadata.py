@@ -4,7 +4,7 @@ import json
 import math
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from html import unescape
@@ -16,6 +16,7 @@ import requests
 from trr_backend.socials.instagram.public_post_extractor import (
     PublicInstagramPost,
     fetch_public_post_html,
+    iter_application_json_payloads,
     parse_public_post_from_html,
 )
 
@@ -39,6 +40,7 @@ _OG_VIDEO_RE = re.compile(
     re.IGNORECASE,
 )
 _SHORTCODE_RE = re.compile(r"^[A-Za-z0-9_-]{5,32}$")
+_PERMALINK_ROUTES = ("p", "reel", "tv", "reels")
 _DURATION_RE = re.compile(
     r'mediaPresentationDuration="PT(?:(?P<h>\d+)H)?(?:(?P<m>\d+)M)?(?:(?P<s>\d+(?:\.\d+)?)S)?"',
     re.IGNORECASE,
@@ -120,11 +122,13 @@ class InstagramFacebookCrosspostMetadata:
     doc_id_used: str | None
     auth_state: str
     raw_media: dict[str, Any]
+    plays_count: int | None = None
 
     def to_payload(self) -> dict[str, Any]:
         return {
             "comments_count": self.comments_count,
             "likes_count": self.likes_count,
+            "plays_count": self.plays_count,
             "is_shared_to_fb": self.is_shared_to_fb,
             "post_id": self.facebook_post_id,
             "post_url": self.facebook_post_url,
@@ -274,9 +278,10 @@ def _extract_shortcode_and_route(shortcode_or_url: str) -> tuple[str, str]:
         return (text, "p") if _SHORTCODE_RE.match(text) else ("", "p")
     parsed = urlparse(text)
     parts = [part for part in parsed.path.split("/") if part]
-    if len(parts) >= 2 and parts[0] in {"p", "reel", "tv"}:
+    if len(parts) >= 2 and parts[0] in _PERMALINK_ROUTES:
+        route = parts[0]
         candidate = str(parts[1] or "").strip()
-        return (candidate, parts[0]) if _SHORTCODE_RE.match(candidate) else ("", parts[0])
+        return (candidate, route) if _SHORTCODE_RE.match(candidate) else ("", route)
     return "", "p"
 
 
@@ -323,28 +328,70 @@ def _iter_data_sjs_payloads(html: str) -> list[dict[str, Any]]:
     return payloads
 
 
-def _find_shortcode_media_item(node: Any) -> dict[str, Any] | None:
+def normalize_instagram_media_id(value: Any) -> str | None:
+    media_id = str(value if value is not None else "").strip().partition("_")[0]
+    return (media_id.lstrip("0") or None) if media_id.isascii() and media_id.isdecimal() else None
+
+
+def permalink_media_matches(
+    media: Mapping[str, Any],
+    shortcode: str,
+    *,
+    expected_media_id: str | int | None = None,
+) -> bool:
+    """Check the native identity of an already selected post-root candidate."""
+    if not _SHORTCODE_RE.fullmatch(shortcode):
+        return False
+    codes = {str(media[key]).strip() for key in ("shortcode", "shortCode", "code") if media.get(key)}
+    ids = {media_id for key in ("pk", "id", "media_id") if (media_id := normalize_instagram_media_id(media.get(key)))}
+    if expected_media_id is not None:
+        expected = normalize_instagram_media_id(expected_media_id)
+        if expected is None or ids != {expected}:
+            return False
+    if codes:
+        return codes == {shortcode}
+    return ids == {_shortcode_to_media_id(shortcode)}
+
+
+def _find_shortcode_media_item(
+    node: Any, *, shortcode: str, expected_media_id: str | int | None = None
+) -> dict[str, Any] | None:
     if isinstance(node, dict):
         if _is_excluded_post_detail_payload(node):
             return None
-        media = _fetch_xdt_media_dict(node)
-        if media is not None:
-            return media
+        public_media = node.get("xig_polaris_media")
+        if isinstance(public_media, dict) and permalink_media_matches(
+            public_media, shortcode, expected_media_id=expected_media_id
+        ):
+            details = public_media.get("if_not_gated_logged_out", public_media)
+            if isinstance(details, dict) and permalink_media_matches(
+                details, shortcode, expected_media_id=expected_media_id
+            ):
+                return details
+        for key in ("fetch__XDTMediaDict", "xdt_shortcode_media"):
+            media = node.get(key)
+            if isinstance(media, dict) and permalink_media_matches(
+                media, shortcode, expected_media_id=expected_media_id
+            ):
+                return media
         media_info = node.get("xdt_api__v1__media__shortcode__web_info")
         if isinstance(media_info, dict):
             items = media_info.get("items")
-            if isinstance(items, list) and items and isinstance(items[0], dict):
-                return items[0]
-        for value in node.values():
-            found = _find_shortcode_media_item(value)
-            if found is not None:
-                return found
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict) and permalink_media_matches(
+                        item, shortcode, expected_media_id=expected_media_id
+                    ):
+                        return item
+        children = node.values()
+    elif isinstance(node, list):
+        children = node
+    else:
         return None
-    if isinstance(node, list):
-        for value in node:
-            found = _find_shortcode_media_item(value)
-            if found is not None:
-                return found
+    for value in children:
+        found = _find_shortcode_media_item(value, shortcode=shortcode, expected_media_id=expected_media_id)
+        if found is not None:
+            return found
     return None
 
 
@@ -354,15 +401,6 @@ def _is_excluded_post_detail_payload(node: dict[str, Any]) -> bool:
         if friendly_name in _POST_DETAIL_EXCLUDED_FRIENDLY_NAMES:
             return True
     return False
-
-
-def _fetch_xdt_media_dict(node: dict[str, Any]) -> dict[str, Any] | None:
-    data = node.get("data")
-    media = data.get("fetch__XDTMediaDict") if isinstance(data, dict) else None
-    if isinstance(media, dict):
-        return media
-    media = node.get("fetch__XDTMediaDict")
-    return media if isinstance(media, dict) else None
 
 
 def _iter_nested_dicts(node: Any) -> list[dict[str, Any]]:
@@ -469,14 +507,19 @@ def _facebook_crosspost_metadata_from_media(
     doc_id_used: str | None,
     auth_state: str,
 ) -> InstagramFacebookCrosspostMetadata | None:
-    comments_count = _coerce_non_negative_int(media.get("fb_comment_count"))
-    likes_count = _coerce_non_negative_int(media.get("fb_like_count"))
+    from trr_backend.socials.instagram.post_details import metric_observations
+
+    metrics = metric_observations(media, observed_at=observed_at)
+    comments_count = metrics.get("fb_comment_count", {}).get("value")
+    likes_count = metrics.get("fb_like_count", {}).get("value")
+    plays_count = metrics.get("fb_play_count", {}).get("value")
     is_shared_to_fb = _coerce_optional_bool(media.get("is_shared_to_fb"))
     crosspost_metadata = _decode_metadata_mapping(media.get("crosspost_metadata"))
     social_context = _decode_metadata_mapping(media.get("social_context"))
     has_field = (
         comments_count is not None
         or likes_count is not None
+        or plays_count is not None
         or is_shared_to_fb is not None
         or bool(crosspost_metadata)
         or bool(social_context)
@@ -486,6 +529,7 @@ def _facebook_crosspost_metadata_from_media(
     return InstagramFacebookCrosspostMetadata(
         comments_count=comments_count,
         likes_count=likes_count,
+        plays_count=plays_count,
         is_shared_to_fb=is_shared_to_fb,
         crosspost_metadata=dict(crosspost_metadata),
         social_context=dict(social_context),
@@ -507,7 +551,10 @@ def fetch_permalink_media_item(
     headers: dict[str, str] | None = None,
     cookies: dict[str, str] | None = None,
     transport: Any = None,
+    expected_media_id: str | int | None = None,
+    _public_document: bool = False,
 ) -> dict[str, Any] | None:
+    from trr_backend.socials.instagram.public_response import PublicRequestClient
     from trr_backend.socials.instagram.request_client import InstagramRequestClient, InstagramRequestFailure
 
     shortcode, preferred_route = _extract_shortcode_and_route(shortcode_or_url)
@@ -515,7 +562,8 @@ def fetch_permalink_media_item(
         return None
     req_headers = {**_DEFAULT_HEADERS, **(headers or {})}
     client = session or requests.Session()
-    routes = [preferred_route, *[route for route in ("p", "reel", "tv") if route != preferred_route]]
+    request_client = (PublicRequestClient if _public_document else InstagramRequestClient)(session=client)
+    routes = [preferred_route, *[route for route in _PERMALINK_ROUTES if route != preferred_route]]
     last_request_error: requests.RequestException | None = None
     had_success_response = False
     for route in routes:
@@ -524,7 +572,7 @@ def fetch_permalink_media_item(
             if transport is not None:
                 body = transport.request(url, text=True)
             else:
-                body = InstagramRequestClient(session=client).get_text(
+                body = request_client.get_text(
                     url, query_type="permalink", headers=req_headers, cookies=cookies or {}, timeout=timeout
                 )
             had_success_response = True
@@ -538,11 +586,16 @@ def fetch_permalink_media_item(
             last_request_error = exc
             continue
 
-        payloads = _iter_data_sjs_payloads(body or "")
+        payloads = [*_iter_data_sjs_payloads(body or ""), *iter_application_json_payloads(body or "")]
         for payload in payloads:
             if transport is not None:
                 transport.check_deadline()
-            found = _find_shortcode_media_item(payload)
+            # Some public application/json documents contain just {"media": the_post}.
+            # Restrict this shape to the document root; recommendations also have media children.
+            if isinstance(payload, dict) and set(payload) == {"media"} and isinstance(payload["media"], dict):
+                if permalink_media_matches(payload["media"], shortcode, expected_media_id=expected_media_id):
+                    return payload["media"]
+            found = _find_shortcode_media_item(payload, shortcode=shortcode, expected_media_id=expected_media_id)
             if found is not None:
                 return found
         if transport is not None:
@@ -551,6 +604,25 @@ def fetch_permalink_media_item(
     if not had_success_response and last_request_error is not None:
         raise last_request_error
     return None
+
+
+def fetch_guest_permalink_media_item(
+    shortcode_or_url: str,
+    *,
+    expected_media_id: str | int | None = None,
+) -> dict[str, Any] | None:
+    """Fetch a permalink in a fresh anonymous document session."""
+    from trr_backend.ingestion.public_http import PUBLIC_DOCUMENT_HEADERS, PublicDocumentSession
+
+    with PublicDocumentSession() as session:
+        session.discard_cookies = True
+        return fetch_permalink_media_item(
+            shortcode_or_url,
+            session=cast(requests.Session, session),
+            headers=PUBLIC_DOCUMENT_HEADERS,
+            expected_media_id=expected_media_id,
+            _public_document=True,
+        )
 
 
 def _candidate_resolution_score(value: Any) -> tuple[int, int]:
@@ -1285,7 +1357,7 @@ def _fetch_post_root_graphql_media(
     )
     response.raise_for_status()
     payload = response.json()
-    return _find_shortcode_media_item(payload)
+    return _find_shortcode_media_item(payload, shortcode=shortcode)
 
 
 def _html_shared_data_node(html: str) -> dict[str, Any] | None:
@@ -1417,7 +1489,7 @@ def _fetch_permalink_html(
     shortcode, preferred_route = _extract_shortcode_and_route(shortcode_or_url)
     if not shortcode:
         return None, None
-    routes = [preferred_route, *[route for route in ("p", "reel", "tv") if route != preferred_route]]
+    routes = [preferred_route, *[route for route in _PERMALINK_ROUTES if route != preferred_route]]
     last_error: requests.RequestException | None = None
     for route in routes:
         url = f"https://www.instagram.com/{route}/{shortcode}/"
@@ -1461,7 +1533,7 @@ def fetch_instagram_facebook_crosspost_metadata(
     if html:
         html_doc_ids = _post_root_doc_ids_from_html(html)
         for payload in _iter_data_sjs_payloads(html):
-            media = _find_shortcode_media_item(payload)
+            media = _find_shortcode_media_item(payload, shortcode=shortcode)
             if media is None:
                 continue
             metadata = _facebook_crosspost_metadata_from_media(
@@ -1713,7 +1785,7 @@ def resolve_instagram_media(
         if html_cache:
             payloads = _iter_data_sjs_payloads(html_cache)
             for payload in payloads:
-                media_item = _find_shortcode_media_item(payload)
+                media_item = _find_shortcode_media_item(payload, shortcode=shortcode)
                 if media_item is not None:
                     break
             if media_item is not None:

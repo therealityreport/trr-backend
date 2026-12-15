@@ -82,7 +82,8 @@ def test_extracts_single_video_public_post_from_application_json() -> None:
     assert post.taken_at == 1_700_000_000
     assert post.like_count == 1234
     assert post.comment_count == 56
-    assert post.view_count == 7890
+    assert post.view_count is None
+    assert post.video_play_count == 7890
     assert post.media_type == "video"
     assert post.product_type == "clips"
     assert post.profile_tags == ["host"]

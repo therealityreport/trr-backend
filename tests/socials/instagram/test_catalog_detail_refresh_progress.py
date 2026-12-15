@@ -7,8 +7,12 @@ from typing import Any, cast
 
 import pytest
 
+from tests.ingestion import test_canonical
 from trr_backend.socials.instagram import catalog_ingest as catalog
+from trr_backend.socials.instagram import permalink_metadata, request_client
 from trr_backend.socials.pipelines.account_catalog import progress
+
+isolated_postgres = test_canonical.database
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -38,9 +42,7 @@ def _fake_db_connection(**_kwargs: Any):
 
 class _FakeDetailScraper:
     def fetch_post_info(self, shortcode: str, *, delay: float) -> dict[str, Any]:
-        assert shortcode == "SHORT1"
-        assert delay >= 0
-        return {"items": [{"code": shortcode}]}
+        raise AssertionError("Post Details must use the guest permalink")
 
     def _parse_post_node(self, node: dict[str, Any], _config: Any) -> SimpleNamespace:
         post = SimpleNamespace(
@@ -64,13 +66,113 @@ class _FakeDetailScraper:
         return post
 
 
-def test_detail_refresh_stamps_metadata_on_successful_fetched_post(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_listing_metrics_cannot_satisfy_detail_refresh() -> None:
+    now = datetime(2026, 7, 8, tzinfo=UTC)
+    row = {"metadata_scraped_at": now, "metadata_source": "gallery_snapshot"}
+    gallery = {"likes": 0, "comments": 0, "views_observed": 0}
+
+    listing = catalog.classify_instagram_detail_refresh_need(row, gallery, now_utc=now, require_permalink_proof=True)
+    verified = catalog.classify_instagram_detail_refresh_need(
+        {**row, "metadata_source": "public_permalink"}, now_utc=now, require_permalink_proof=True
+    )
+
+    assert listing["fetch_needed"] is True
+    assert listing["reasons"] == ["missing_permalink_evidence"]
+    assert verified["fetch_needed"] is False
+    assert verified["satisfaction_source"] == "existing"
+
+
+def test_legacy_guest_details_use_capture_time_and_reject_late_older_writes(isolated_postgres, monkeypatch) -> None:
+    from trr_backend.socials.instagram import InstagramScraper, ScrapeConfig
+
+    initial = datetime(2026, 7, 8, tzinfo=UTC)
+    older = initial + timedelta(minutes=1)
+    newer = initial + timedelta(minutes=2)
+    config = ScrapeConfig(username="bravotv", hashtags=[], date_start=None, date_end=None)
+    scraper = InstagramScraper(cookies={}, attach_auth_session=False, strict_public_credentials=True)
+
+    def captured(shortcode: str, caption: str, observed_at: datetime):
+        source = {"code": shortcode, "caption": {"text": caption}, "like_count": 1, "comment_count": 0}
+        post = scraper._parse_post_node(source, config)  # noqa: SLF001
+        post.post_detail_source = source
+        monkeypatch.setattr(post, "metadata_source", "public_permalink", raising=False)
+        monkeypatch.setattr(post, "metadata_scraped_at", observed_at, raising=False)
+        return post
+
+    with isolated_postgres() as conn, conn.cursor() as cur:
+        # The base canonical fixture omits the durable observation index used
+        # by the legacy batch's shared canonical sync SQL.
+        cur.execute(
+            """create unique index if not exists social_post_observations_detail_target_idx
+            on social.social_post_observations(detail_run_id, detail_source_id)
+            where detail_run_id is not null"""
+        )
+        cur.execute(
+            """insert into social.instagram_posts (shortcode, username, caption, scraped_at)
+            values ('SHORT1', 'bravotv', 'initial', %s), ('SHORT2', 'bravotv', 'initial', %s)""",
+            (initial, initial),
+        )
+    with isolated_postgres() as conn:
+        written = catalog._batch_upsert_instagram_posts(
+            None, job_id=None, account="bravotv", posts=[captured("SHORT1", "newer", newer)], conn=conn
+        )
+        assert len(written) == 1
+        assert written[0]["scraped_at"] == written[0]["metadata_scraped_at"] == newer
+    with isolated_postgres() as conn, conn.cursor() as cur:
+        # A newer private payload alone must also fence an older post capture.
+        cur.execute(
+            """insert into social.instagram_post_payloads (post_id, payload_updated_at, post_details)
+            select id, %s, '{"source":{"marker":true}}'::jsonb from social.instagram_posts where shortcode='SHORT2'""",
+            (newer,),
+        )
+    stale: set[str] = set()
+    with isolated_postgres() as conn, conn.cursor() as cur:
+        written = catalog._batch_upsert_instagram_posts(
+            None,
+            job_id=None,
+            account="bravotv",
+            posts=[captured("SHORT1", "stale", older), captured("SHORT2", "stale", older)],
+            conn=conn,
+            stale_detail_shortcodes=stale,
+        )
+        assert written == []
+        assert stale == {"SHORT1", "SHORT2"}
+        cur.execute(
+            """select p.caption, p.scraped_at, s.payload_updated_at, s.post_details
+            from social.instagram_posts p join social.instagram_post_payloads s on s.post_id=p.id
+            order by p.shortcode"""
+        )
+        new_post, sidecar_only = cur.fetchall()
+        assert new_post[:3] == ("newer", newer, newer)
+        assert new_post[3]["caption"]["text"] == "newer"
+        assert sidecar_only == ("initial", initial, newer, {"source": {"marker": True}})
+
+
+@pytest.mark.parametrize(
+    "result, error",
+    [
+        ("success", None),
+        ("empty", "public_permalink_unresolved"),
+        ("login", "redirect_login"),
+        ("decoy", "public_permalink_identity_mismatch"),
+        ("stale", "detail_capture_stale"),
+        ("write_missing", "detail_write_missing"),
+    ],
+)
+def test_detail_refresh_stamps_metadata_on_successful_fetched_post(
+    monkeypatch: pytest.MonkeyPatch, result: str, error: str | None
+) -> None:
     fixed_now = datetime(2026, 7, 8, 12, 0, tzinfo=UTC)
     captured_posts: list[Any] = []
     progress_updates: list[dict[str, Any]] = []
 
     def _fake_upsert_instagram_post(*_args: Any, posts: list[Any], **_kwargs: Any) -> list[dict[str, Any]]:
         captured_posts.extend(posts)
+        if result == "stale":
+            _kwargs["stale_detail_shortcodes"].add(posts[0].shortcode)
+            return []
+        if result == "write_missing":
+            return []
         return [
             {
                 "id": "post-1",
@@ -83,8 +185,23 @@ def test_detail_refresh_stamps_metadata_on_successful_fetched_post(monkeypatch: 
 
     _patch_catalog_and_core(monkeypatch, "_now_utc", lambda: fixed_now)
     _patch_catalog_and_core(monkeypatch, "_shared_instagram_account_execution", _fake_account_execution)
-    _patch_catalog_and_core(monkeypatch, "_shared_instagram_frontier_auth_validation", lambda _config: (False, None))
-    _patch_catalog_and_core(monkeypatch, "_build_shared_instagram_scraper", lambda **_kwargs: _FakeDetailScraper())
+
+    def build_scraper(*, authenticated: bool) -> _FakeDetailScraper:
+        assert authenticated is False
+        return _FakeDetailScraper()
+
+    def fetch_guest(permalink: str, *, expected_media_id: str | None) -> dict[str, Any] | None:
+        assert permalink == "https://www.instagram.com/reels/SHORT1/"
+        assert expected_media_id == "12345"
+        if result == "empty":
+            return None
+        if result == "login":
+            raise request_client.InstagramRequestFailure("redirect_login", status_code=302, retryable=False)
+        return {"code": "SHORT1", "id": "789_25" if result == "decoy" else "12345_25"}
+
+    _patch_catalog_and_core(monkeypatch, "_build_shared_instagram_scraper", build_scraper)
+    monkeypatch.setattr(permalink_metadata, "fetch_guest_permalink_media_item", fetch_guest)
+    monkeypatch.setenv("SOCIAL_INSTAGRAM_DELAY_SEC", "0")
     _patch_catalog_and_core(
         monkeypatch,
         "_shared_account_expected_total_posts_from_config",
@@ -99,6 +216,8 @@ def test_detail_refresh_stamps_metadata_on_successful_fetched_post(monkeypatch: 
             {
                 "id": "post-1",
                 "shortcode": "SHORT1",
+                "media_id": "12345_25",
+                "media_type": "reel",
                 "likes": 1,
                 "comments_count": 1,
                 "views": 1,
@@ -123,11 +242,20 @@ def test_detail_refresh_stamps_metadata_on_successful_fetched_post(monkeypatch: 
         progress_cb=progress_updates.append,
     )
 
+    if error:
+        assert meta["details_refreshed_posts"] == 0
+        assert meta["details_refresh_errors"] == 1
+        assert meta["details_refresh_error_reasons"] == {error: 1}
+        assert rows == []
+        assert len(captured_posts) == (1 if result in {"stale", "write_missing"} else 0)
+        return
+
     assert meta["details_refreshed_posts"] == 1
     assert rows[0]["metadata_scraped_at"] == fixed_now
-    assert rows[0]["metadata_source"] == "api_permalink"
+    assert rows[0]["metadata_source"] == "public_permalink"
     assert captured_posts[0].metadata_scraped_at == fixed_now
-    assert captured_posts[0].metadata_source == "api_permalink"
+    assert captured_posts[0].metadata_source == "public_permalink"
+    assert captured_posts[0].post_detail_source == {"code": "SHORT1", "id": "12345_25"}
     assert captured_posts[0].metadata_error is None
     assert meta["expected_total_posts"] == 17_518
     assert meta["total_posts"] == 1
@@ -589,9 +717,11 @@ def test_durable_detail_checkpoint_against_isolated_postgres(monkeypatch: pytest
         monkeypatch.setattr(
             targets,
             "claim_target",
-            lambda *args: {**target, "lease_expires_at": datetime.now(UTC) + timedelta(seconds=55)}
-            if (target := claim_target(*args)) is not None
-            else None,
+            lambda *args: (
+                {**target, "lease_expires_at": datetime.now(UTC) + timedelta(seconds=55)}
+                if (target := claim_target(*args)) is not None
+                else None
+            ),
         )
     if scenario == "provider":
         from trr_backend.socials.control_plane import dispatch_runtime

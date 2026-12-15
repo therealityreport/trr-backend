@@ -132,7 +132,6 @@ class _ScraplingPostDTO:
     audio_url: str | None = None
     video_duration: float | None = None
     child_posts_data: list[dict[str, Any]] = field(default_factory=list)
-    inline_comment_samples: list[Any] = field(default_factory=list)
     # Mirror fields (left empty — mirroring handled separately)
     hosted_media_urls: list[str] = field(default_factory=list)
     hosted_thumbnail_url: str | None = None
@@ -169,8 +168,6 @@ def _merge_persist_diagnostics(
     posts_upserted: int,
     posts_skipped: int,
     posts_skipped_by_reason: dict[str, int],
-    inline_comments_upserted: int,
-    inline_comments_skipped: int,
 ) -> dict[str, Any]:
     existing = existing_summary if isinstance(existing_summary, dict) else {}
     existing_reasons = _reason_counts(existing.get("posts_skipped_by_reason"))
@@ -183,10 +180,8 @@ def _merge_persist_diagnostics(
         "posts_upserted": _counter_value(existing.get("posts_upserted")) + _counter_value(posts_upserted),
         "posts_skipped": _counter_value(existing.get("posts_skipped")) + _counter_value(posts_skipped),
         "posts_skipped_by_reason": merged_reasons,
-        "inline_comments_upserted": _counter_value(existing.get("inline_comments_upserted"))
-        + _counter_value(inline_comments_upserted),
-        "inline_comments_skipped": _counter_value(existing.get("inline_comments_skipped"))
-        + _counter_value(inline_comments_skipped),
+        "inline_comments_upserted": _counter_value(existing.get("inline_comments_upserted")),
+        "inline_comments_skipped": _counter_value(existing.get("inline_comments_skipped")),
     }
 
 
@@ -198,8 +193,6 @@ def _update_job_persist_diagnostics(
     posts_upserted: int,
     posts_skipped: int,
     posts_skipped_by_reason: dict[str, int],
-    inline_comments_upserted: int,
-    inline_comments_skipped: int,
 ) -> None:
     existing_row = (
         pg.fetch_one(
@@ -220,8 +213,6 @@ def _update_job_persist_diagnostics(
         posts_upserted=posts_upserted,
         posts_skipped=posts_skipped,
         posts_skipped_by_reason=posts_skipped_by_reason,
-        inline_comments_upserted=inline_comments_upserted,
-        inline_comments_skipped=inline_comments_skipped,
     )
     pg.fetch_one(
         """
@@ -541,7 +532,6 @@ def _graph_node_to_post_dto(node: dict[str, Any], *, account_handle: str) -> _Sc
         audio_url=normalized.audio_url,
         video_duration=normalized.video_duration,
         child_posts_data=[_normalizer_object_to_dict(child) for child in normalized.child_posts],
-        inline_comment_samples=normalized.inline_comment_samples,
         metadata_scraped_at=datetime.now(tz=UTC),
         metadata_source="posts_scrapling",
         _raw_node=node,
@@ -565,8 +555,6 @@ def persist_instagram_posts(
     context = repo.get_season_context(season_id) if season_id else None
     posts_upserted = 0
     posts_skipped = 0
-    inline_comments_upserted = 0
-    inline_comments_skipped = 0
     posts_skipped_by_reason: dict[str, int] = {}
 
     def _record_skip(reason: str) -> None:
@@ -624,32 +612,6 @@ def persist_instagram_posts(
                 continue
 
             posts_upserted += 1
-            inline_samples = list(getattr(dto, "inline_comment_samples", []) or [])
-            if inline_samples:
-                post_id = str((upserted or {}).get("id") or "").strip()
-                if context is not None and post_id:
-                    inline_stats: dict[str, int] = {}
-                    try:
-                        inline_comments_upserted += int(
-                            repo._batch_upsert_instagram_comments(
-                                context,
-                                job_id=job_id,
-                                run_id=run_id,
-                                account=account_handle,
-                                post_id=post_id,
-                                comments=inline_samples,
-                                persist_stats=inline_stats,
-                                source_scope=source_scope,
-                                enable_media_followups=False,
-                                conn=conn,
-                            )
-                            or 0
-                        )
-                    except Exception:  # noqa: BLE001
-                        logger.exception("Failed to persist inline comment samples for shortcode=%s", shortcode)
-                        inline_comments_skipped += len(inline_samples)
-            else:
-                inline_comments_skipped += len(inline_samples)
 
         if job_id:
             _update_job_persist_diagnostics(
@@ -659,8 +621,6 @@ def persist_instagram_posts(
                 posts_upserted=posts_upserted,
                 posts_skipped=posts_skipped,
                 posts_skipped_by_reason=posts_skipped_by_reason,
-                inline_comments_upserted=inline_comments_upserted,
-                inline_comments_skipped=inline_comments_skipped,
             )
 
     return PersistedInstagramPosts(

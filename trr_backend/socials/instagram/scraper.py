@@ -92,7 +92,12 @@ from trr_backend.socials.instagram.identity_pool import (
 from trr_backend.socials.instagram.permalink_metadata import (
     _shortcode_to_media_id as permalink_shortcode_to_media_id,
 )
-from trr_backend.socials.instagram.post_normalizer import _extract_repost_count
+from trr_backend.socials.instagram.post_normalizer import (
+    _PLAY_COUNT_ALIASES,
+    _VIEW_COUNT_ALIASES,
+    _extract_count_aliases,
+    _extract_repost_count,
+)
 from trr_backend.socials.instagram.rate_controller import InstagramRateController
 from trr_backend.socials.instagram.request_client import InstagramRequestClient, InstagramRequestFailure
 from trr_backend.socials.instagram.resume_state import InstagramResumeState
@@ -261,7 +266,7 @@ class InstagramComment:
     user_id: str
     created_at: int
     date_time: str
-    likes: int
+    likes: int | None
     is_reply: bool
     parent_comment_id: str | None  # ID of parent comment if this is a reply
     reply_count: int | None
@@ -310,7 +315,7 @@ class InstagramComment:
     is_edited: bool = False
     is_pinned: bool = False
     meta_ai_comment_type: str = "NONE"
-    child_comment_count: int | None = 0
+    child_comment_count: int | None = None
     liked_by_media_coauthors: bool = False
     cursor_min_id: str | None = None
     cursor_param: str | None = None
@@ -427,12 +432,14 @@ class InstagramPost:
     audio_url: str | None = None
     video_duration: float | None = None
     child_posts_data: list[dict[str, Any]] = field(default_factory=list)
+    post_detail_source: dict[str, Any] | None = field(default=None, repr=False)
     detail_snapshot: dict[str, Any] = field(default_factory=dict)
     comment_count_observations: dict[str, Any] = field(default_factory=dict)
     comment_count_observation_conflicts: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         result = asdict(self)
+        result.pop("post_detail_source", None)
         # Convert nested comments
         result["comment_list"] = [c.to_dict() if hasattr(c, "to_dict") else c for c in self.comment_list]
         return result
@@ -473,34 +480,8 @@ class InstagramScraper:
     DATE_START_CONSECUTIVE_BEFORE_LIMIT = 3
     DEFAULT_METRICS_MAX_PAGES = 0
     DEFAULT_METRICS_TIMEOUT_SECONDS = 420
-    _VIEW_COUNT_FIELD_PRIORITY = (
-        "video_view_count",
-        "videoViewCount",
-        "view_count",
-        "play_count",
-        "video_play_count",
-        "videoPlayCount",
-        "playCount",
-        "viewCount",
-    )
-    _VIEW_COUNT_FIELD_PRIORITY_LOWER = {
-        "video_view_count",
-        "videoviewcount",
-        "view_count",
-        "play_count",
-        "video_play_count",
-        "videoplaycount",
-        "playcount",
-        "viewcount",
-    }
-    _VIEW_COUNT_TEXT_FIELDS = (
-        "accessibility_caption",
-        "accessibilityCaption",
-        "caption",
-        "text",
-        "overlayText",
-        "overlay_text",
-    )
+    _VIEW_COUNT_FIELD_PRIORITY = _VIEW_COUNT_ALIASES
+    _VIEW_COUNT_TEXT_FIELDS = ("overlayText", "overlay_text")
 
     def __init__(
         self,
@@ -2262,7 +2243,7 @@ class InstagramScraper:
         if not text:
             return None
         match = re.search(
-            r"(?P<count>\d[\d,]*(?:\.\d+)?)\s*(?P<suffix>[KMBkmb])?\s*(?:views?|plays?)\b",
+            r"(?P<count>\d[\d,]*(?:\.\d+)?)\s*(?P<suffix>[KMBkmb])?\s*views?\b",
             text,
             flags=re.IGNORECASE,
         )
@@ -2270,16 +2251,6 @@ class InstagramScraper:
             return None
         compact = f"{match.group('count')}{match.group('suffix') or ''}"
         return cls._parse_compact_count(compact)
-
-    @classmethod
-    def _is_candidate_view_metric_key(cls, key: str) -> bool:
-        normalized = str(key or "").strip()
-        if not normalized:
-            return False
-        lowered = normalized.lower()
-        if lowered in cls._VIEW_COUNT_FIELD_PRIORITY_LOWER:
-            return True
-        return lowered.endswith("_view_count") or lowered.endswith("_play_count")
 
     @staticmethod
     def _normalize_metric_raw_value(value: Any) -> Any:
@@ -2291,41 +2262,6 @@ class InstagramScraper:
                 return compact
             return compact[:117] + "..."
         return str(value)[:120]
-
-    def _collect_view_candidates(
-        self,
-        node: Any,
-        *,
-        prefix: str = "",
-        depth: int = 0,
-        out: list[tuple[str, Any]] | None = None,
-    ) -> list[tuple[str, Any]]:
-        candidates = out if out is not None else []
-        if depth > 5:
-            return candidates
-        if isinstance(node, dict):
-            for key, value in node.items():
-                key_text = str(key or "").strip()
-                path = f"{prefix}.{key_text}" if prefix else key_text
-                if self._is_candidate_view_metric_key(key_text):
-                    candidates.append((path, value))
-                if key_text in self._VIEW_COUNT_TEXT_FIELDS and isinstance(value, str):
-                    text_count = self._extract_count_from_text_metric(value)
-                    if text_count is not None:
-                        candidates.append((f"{path}:text_metric", text_count))
-                if isinstance(value, (dict, list)):
-                    self._collect_view_candidates(
-                        value,
-                        prefix=path,
-                        depth=depth + 1,
-                        out=candidates,
-                    )
-            return candidates
-        if isinstance(node, list):
-            for idx, item in enumerate(node):
-                path = f"{prefix}[{idx}]" if prefix else f"[{idx}]"
-                self._collect_view_candidates(item, prefix=path, depth=depth + 1, out=candidates)
-        return candidates
 
     def _extract_video_views(self, node: dict[str, Any]) -> tuple[int | None, str | None, list[dict[str, Any]]]:
         raw_candidates: list[dict[str, Any]] = []
@@ -2357,11 +2293,14 @@ class InstagramScraper:
             if parsed_text is not None:
                 return parsed_text, f"node.{text_key}:text_metric", raw_candidates[:10]
 
-        for source_path, raw_value in self._collect_view_candidates(node):
+        clips = node.get("clips_metadata")
+        if isinstance(clips, dict) and "view_count" in clips:
+            source = "node.clips_metadata.view_count"
+            raw_value = clips["view_count"]
             parsed = self._parse_compact_count(raw_value)
-            _record(source_path, raw_value, parsed)
+            _record(source, raw_value, parsed)
             if parsed is not None:
-                return parsed, source_path, raw_candidates[:10]
+                return parsed, source, raw_candidates[:10]
 
         return None, None, raw_candidates[:10]
 
@@ -2854,8 +2793,15 @@ class InstagramScraper:
         result["product_type"] = str(node.get("productType") or node.get("product_type") or "").strip() or None
 
         # video_play_count (distinct from video_view_count)
-        vpc = node.get("videoPlayCount") or node.get("video_play_count")
-        result["video_play_count"] = self._coerce_int(vpc, 0) if vpc is not None else None
+        play_count = _extract_count_aliases(node, _PLAY_COUNT_ALIASES)
+        if play_count is None:
+            for key in _PLAY_COUNT_ALIASES:
+                value = node.get(key)
+                if isinstance(value, str):
+                    play_count = self._parse_compact_count(value)
+                    if play_count is not None:
+                        break
+        result["video_play_count"] = play_count
 
         # alt text
         result["alt_text"] = (
@@ -4269,7 +4215,7 @@ class InstagramScraper:
             "reply_count",
             "replies_count",
         )
-        child_comment_count = _coerce_optional_nonneg_int(raw_child_comment_count) or 0
+        child_comment_count = _coerce_optional_nonneg_int(raw_child_comment_count)
         normalized_phase = (
             "child"
             if is_reply or parent_id
@@ -4351,10 +4297,10 @@ class InstagramScraper:
             user_id=str(user_id or ""),
             created_at=created_at,
             date_time=datetime.fromtimestamp(created_at, tz=UTC).strftime("%Y-%m-%d %H:%M:%S") if created_at else "",
-            likes=self._coerce_int(likes, 0),
+            likes=_coerce_optional_nonneg_int(likes),
             is_reply=is_reply,
             parent_comment_id=parent_id,
-            reply_count=self._coerce_int(reply_count, 0),
+            reply_count=_coerce_optional_nonneg_int(reply_count),
             reply_depth=normalized_reply_depth,
             media_urls=self._extract_comment_media_urls(data),
             hosted_media_urls=self._extract_hosted_comment_media_urls(data),

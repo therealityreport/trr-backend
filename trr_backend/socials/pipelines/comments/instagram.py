@@ -14,6 +14,7 @@ from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from typing import Any
 
+from trr_backend.socials.instagram.comment_counts import comment_source_snapshot_type_sql
 from trr_backend.socials.instagram.comments_scrapling.public_mode import (
     PUBLIC_COMMENTS_LOAD_STRATEGY,
     PUBLIC_COMMENTS_SCRAPE_MODE,
@@ -331,6 +332,7 @@ def _instagram_social_account_comments_coverage_diagnostics(
                 end as media_url_count
               from social.instagram_comments c
               join posts p on p.id = c.post_id
+              where {comment_source_snapshot_type_sql("c")} <> 'listing_inline_sample'
             ),
             comment_by_post as (
               select
@@ -973,6 +975,7 @@ def _instagram_social_account_comment_target_preview(
             {active_count_expr} as saved_comments
           from deduped_posts dp
           left join social.instagram_comments c on c.post_id = dp.post_id
+            and {comment_source_snapshot_type_sql("c")} <> 'listing_inline_sample'
           group by dp.shortcode
         ),
         targets as (
@@ -1023,6 +1026,7 @@ def _instagram_social_account_comment_target_preview(
             max(coalesce(c.last_seen_at, c.scraped_at)) as last_seen_at
           from social.instagram_posts p
           left join social.instagram_comments c on c.post_id = p.id
+            and {comment_source_snapshot_type_sql("c")} <> 'listing_inline_sample'
           where {owner_match_clause}
             and nullif(p.shortcode, '') is not null
             and {reported_comments_expr} > 0{owner_window_sql}
@@ -1153,6 +1157,7 @@ def _instagram_social_account_comments_target_counts(
                 max(coalesce(c.last_seen_at, c.scraped_at)) as last_seen_at
               from social.instagram_comments c
               join posts p on p.id = c.post_id
+              where {comment_source_snapshot_type_sql("c")} <> 'listing_inline_sample'
               group by c.post_id
             ),
             reconciled_posts as (
@@ -1309,6 +1314,7 @@ def _instagram_social_account_comment_target_shortcodes(
             {active_count_expr} as saved_comments
           from deduped_posts dp
           left join social.instagram_comments c on c.post_id = dp.post_id
+            and {comment_source_snapshot_type_sql("c")} <> 'listing_inline_sample'
           group by dp.shortcode
         )
         select
@@ -1348,6 +1354,7 @@ def _instagram_social_account_comment_target_shortcodes(
             max(coalesce(c.last_seen_at, c.scraped_at)) as last_seen_at
           from social.instagram_posts p
           left join social.instagram_comments c on c.post_id = p.id
+            and {comment_source_snapshot_type_sql("c")} <> 'listing_inline_sample'
           where {owner_match_clause}
             and nullif(p.shortcode, '') is not null
             and {reported_comments_expr} > 0{owner_window_sql}
@@ -1535,6 +1542,7 @@ def _instagram_social_account_incomplete_comment_target_shortcodes(
             on p.id = c.post_id
           join candidate_rows d
             on p.shortcode = d.shortcode
+          where {comment_source_snapshot_type_sql("c")} <> 'listing_inline_sample'
           group by p.shortcode
         )
         select d.shortcode
@@ -1712,6 +1720,7 @@ def _instagram_filter_incomplete_comment_targets(
             count(c.id) filter (where {missing_condition})::bigint as classified_missing_comments
           from selected_posts sp
           left join social.instagram_comments c on c.post_id = sp.post_id
+            and {comment_source_snapshot_type_sql("c")} <> 'listing_inline_sample'
           group by sp.shortcode
         )
         select
@@ -2288,6 +2297,7 @@ def start_social_account_comments_scrape(
     inline_worker_id: str | None = None,
     allow_local_dev_inline_bypass: bool = False,
     comments_enable_media_followups: bool = False,
+    comments_include_post_details: bool = False,
     launch_group_id: str | None = None,
     dispatch_immediately: bool = True,
     skip_launch_auth_probe: bool = False,
@@ -2342,6 +2352,11 @@ def start_social_account_comments_scrape(
     _assert_social_account_profile_exists(normalized_platform, normalized_account)
     normalized_max_posts = None if max_posts is None else max(1, int(max_posts))
     normalized_max_comments_per_post = None if max_comments_per_post is None else max(0, int(max_comments_per_post))
+    if comments_include_post_details and (normalized_mode != "single_post" or not public_comments_mode):
+        raise SocialIngestValidationError(
+            "SOCIAL_ACCOUNT_COMMENTS_POST_DETAILS_REQUIRE_SINGLE_PUBLIC_POST",
+            "Combined post details and comments require a single post and the public Relay transport.",
+        )
     explicit_target_source_ids = list(
         dict.fromkeys(str(item or "").strip() for item in list(target_source_ids or []) if str(item or "").strip())
     )
@@ -2658,6 +2673,7 @@ def start_social_account_comments_scrape(
                     else normalized_max_comments_per_post
                 ),
                 "comments_enable_media_followups": bool(comments_enable_media_followups),
+                **({"comments_include_post_details": True} if comments_include_post_details else {}),
                 "instagram_scrape_mode": PUBLIC_COMMENTS_SCRAPE_MODE if public_comments_mode else "authenticated",
                 "comments_worker_count": requested_comments_worker_count,
                 "comments_target_batch_size": effective_comments_target_batch_size,
@@ -3023,7 +3039,7 @@ def _instagram_comments_audit_cursor_counts_by_shortcode(
     if not normalized_shortcodes:
         return {}
     rows = pg.fetch_all(
-        """
+        f"""
         with targets as (
           select unnest(%s::text[]) as shortcode
         ),
@@ -3032,17 +3048,21 @@ def _instagram_comments_audit_cursor_counts_by_shortcode(
             p.shortcode,
             p.id::text as post_id,
             coalesce(p.comments_count, 0)::int as reported_comment_count,
-            -- Prefer the maintained rollup (fast). Fall back to a live COUNT only for
-            -- posts without a rollup row yet, so they don't render a false "0 saved"
-            -- (the rollup does not yet cover every post).
-            coalesce(
-              r.active_comment_count,
-              count(c.id) filter (where coalesce(c.is_missing, false) = false)
-            )::int as saved_comment_count
+            -- The historical rollup includes listing previews. Subtract those rows
+            -- when the rollup is available and count verified rows otherwise.
+            (case when r.active_comment_count is not null then
+              greatest(r.active_comment_count - count(c.id) filter (
+                where {comment_source_snapshot_type_sql("c")} = 'listing_inline_sample' and c.is_missing is not true
+              ), 0)
+            else
+              count(c.id) filter (where c.is_missing is not true
+                and {comment_source_snapshot_type_sql("c")} <> 'listing_inline_sample')
+            end)::int as saved_comment_count
           from social.instagram_posts p
           left join social.instagram_post_comment_rollups r on r.post_id = p.id
           left join social.instagram_comments c
-            on c.post_id = p.id and r.post_id is null
+            on c.post_id = p.id
+            and (r.post_id is null or {comment_source_snapshot_type_sql("c")} = 'listing_inline_sample')
           where p.shortcode = any(%s::text[])
           group by p.shortcode, p.id, p.comments_count, r.active_comment_count
         ),

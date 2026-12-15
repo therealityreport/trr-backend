@@ -152,6 +152,7 @@ xdt_api__v1__media__media_id__comments__parent_comment_id__child_comments__conne
 hd_profile_pic_url_info is_edited has_translation caption_has_translation hashtags mentions
 is_paid_partnership is_advertisement has_audio audio_url music_info clips_metadata users_in_photo
 coauthor_producer_users like_and_view_counts_disabled hide_like_and_view_counts like_count_hidden
+likeAndViewCountsDisabled share_count_disabled is_shared_to_fb
 likes_hidden view_count_hidden views_hidden comment_count_hidden comments_count_hidden
 reply_count replies_count repliesCount reply_count_observed reply_depth comment_id user_id likes
 parent_comment_external_id source_snapshot_type owner_full_name owner_profile_pic_url
@@ -198,7 +199,8 @@ object_count variant_count cdn_url_count comment_results tagged_profiles format 
 sha256 source_role variant_key generated_at hosted_thumbnail_url hosted_media_urls media_mirror_status
 media_mirror_error profile_pic_mirror_status profile_pic_mirror_error hosted_owner_profile_pic_url
 hosted_author_profile_pic_url
-inventory_fingerprint result_inventory_fingerprint comment_settlement basis expected_total observed_total count_gap
+inventory_fingerprint result_inventory_fingerprint original_file_hashes comment_settlement
+basis expected_total observed_total count_gap
 """.split()
 )
 
@@ -213,15 +215,40 @@ PolarisProfileRingsGradientEnabled PolarisRepostsConsumptionEnabled PolarisWebSc
 """.split()
 )
 
+# Reviewed public post source names. Unknown additions retain sanitized examples
+# separately. Per-viewer flags are projected only at the approved post locations.
+CONTENT_KEYS |= frozenset(
+    """
+shortCode type inputUrl commentsCount firstComment latestComments dimensionsHeight dimensionsWidth originalHeight
+originalWidth audioUrl likesCount videoViewCount videoPlayCount igPlayCount ig_play_count fb_like_count fbLikeCount
+fb_play_count fbPlayCount fbCommentCount reshareCount sharesCount shareCount childPosts ownerUsername ownerId
+ownerFullName ownerProfilePicUrl ownerProfilePicUrlHd ownerIsVerified productType videoDuration
+paidPartnership affiliate
+sponsors taggedUsers musicInfo coauthorProducers locationName locationId redirectedFromUrl isCommentsDisabled
+searchTerm searchSource facebookPage threadsNetProfile metaData transcript downloadedVideo error errorDescription
+requestErrorMessages related_topic_pills topic_id topic_name seo_canonical_url ai_label_info ai_labels is_ai_generated
+branded_content_tag_info sponsor_tags original_sound_info original_audio_info artist_name song_name uses_original_audio
+should_mute_audio should_mute_audio_reason audio_id original_audio_title original_audio_subtype is_explicit
+dash_manifest_url video_dash_manifest_url mpd_url video_subtitles_uri subtitle_url captions_url subtitles captions
+video_dash_manifest
+display_uri profile_image_uri is_dash_eligible number_of_qualities seo_original_audio
+language srclang surface caption_id captionId caption_created_at captionCreatedAt caption_is_edited captionIsEdited
+caption_has_translation captionHasTranslation manifest_url
+""".split()
+)
+
 URL_KEYS = frozenset(
     {"url", "src", "display_url", "thumbnail_src", "video_url", "profile_pic_url", "profile_pic_url_hd"}
 )
 URL_KEYS |= frozenset(
     """
-audio_url media_urls thumbnail_url owner_profile_pic_url owner_profile_pic_url_hd
+display_uri profile_image_uri audio_url media_urls thumbnail_url owner_profile_pic_url owner_profile_pic_url_hd
 progressive_download_url cover_artwork_uri uri displayUrl videoUrl image_url imageUrl thumbnailUrl
 media_url mediaUrl animated_image_url animatedImageUrl fixed_height_url fixedHeightUrl
 fixed_width_url fixedWidthUrl webp
+inputUrl redirectedFromUrl facebookPage threadsNetProfile seo_canonical_url downloadedVideo images audioUrl
+ownerProfilePicUrl ownerProfilePicUrlHd dash_manifest_url video_dash_manifest_url mpd_url video_subtitles_uri
+subtitle_url captions_url src
 source_url hosted_url hosted_thumbnail_url hosted_media_urls hosted_owner_profile_pic_url hosted_author_profile_pic_url
 """.split()
 )
@@ -239,6 +266,8 @@ CDN_DELIVERY_KEYS = frozenset(
         "ccb",
         "edm",
         "_nc_cat",
+        "_nc_ct",
+        "_nc_map",
         "_nc_sid",
         "_nc_ht",
         "_nc_ohc",
@@ -277,7 +306,33 @@ def _media_reference(value: str) -> str | None:
         return None
 
 
-def sanitize_payload(payload: dict[str, Any], *, parser_version: str | None = None) -> dict[str, Any]:
+def _additional_image_candidates(value: Any, depth: int = 0) -> Any:
+    """Retain only delivery URLs, dimensions and named candidate containers."""
+    import re
+
+    if depth > 5 or value is None:
+        return None
+    if isinstance(value, list):
+        return [_additional_image_candidates(item, depth + 1) for item in value[:64]]
+    if not isinstance(value, dict):
+        return None
+    result = {}
+    for key, item in list(value.items())[:64]:
+        if key in ("url", "src") and isinstance(item, str):
+            result[key] = _media_reference(item)
+        elif key in ("width", "height") and type(item) is int and item > 0:
+            result[key] = item
+        elif (
+            isinstance(key, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", key) and isinstance(item, (dict, list))
+        ):
+            if nested := _additional_image_candidates(item, depth + 1):
+                result[key] = nested
+    return result
+
+
+def sanitize_payload(
+    payload: dict[str, Any], *, parser_version: str | None = None, collect_post_fields: bool = False
+) -> dict[str, Any]:
     if parser_version in {"instagram-saved-owner-asset-input-v1", "instagram-saved-owner-asset-authorization-v1"}:
         from trr_backend.ingestion.saved_owner_asset import validate_payload
 
@@ -298,12 +353,94 @@ def sanitize_payload(payload: dict[str, Any], *, parser_version: str | None = No
         if depth > MAX_DEPTH:
             raise ValueError("Evidence nesting exceeds the supported bound")
         if isinstance(value, dict):
-            return {name: project(child, depth + 1, name) for name, child in value.items() if name in CONTENT_KEYS}
+            result = {name: project(child, depth + 1, name) for name, child in value.items() if name in CONTENT_KEYS}
+            if key == "image_versions2" and "additional_candidates" in value:
+                result["additional_candidates"] = _additional_image_candidates(value["additional_candidates"])
+            if any(value.get(k) for k in ("code", "shortcode", "shortCode")) and any(
+                value.get(k) for k in ("pk", "id", "media_id")
+            ):
+                from trr_backend.socials.instagram.post_details import unknown_fields
+                from trr_backend.socials.instagram.post_normalizer import _detect_source_shape
+
+                crosspost = value.get("facebook_crosspost")
+                if isinstance(crosspost, dict):
+                    result["facebook_crosspost"] = {
+                        k: (_media_reference(v) if k == "post_url" and isinstance(v, str) else v)
+                        for k, v in crosspost.items()
+                        if k
+                        in {
+                            "comments_count",
+                            "likes_count",
+                            "plays_count",
+                            "is_shared_to_fb",
+                            "post_id",
+                            "post_url",
+                            "source",
+                            "observed_at",
+                        }
+                        and (v is None or type(v) in (str, int, bool))
+                    }
+                for flag in ("commenting_disabled_for_viewer", "if_is_crawler"):
+                    if flag in value and (value[flag] is None or type(value[flag]) is bool):
+                        result[flag] = value[flag]
+                user = value.get("user")
+                if (
+                    isinstance(user, dict)
+                    and "is_unpublished" in user
+                    and (user["is_unpublished"] is None or type(user["is_unpublished"]) is bool)
+                ):
+                    result["user"]["is_unpublished"] = user["is_unpublished"]
+                if collect_post_fields:
+                    review = unknown_fields(value, _detect_source_shape(value))
+                    if review:
+                        result["source_field_review"] = review
+                if isinstance(value.get("source_field_review"), dict):
+                    # Re-read only projector-owned typed examples. Free text or URLs
+                    # masquerading as a retained example never enter the inventory.
+                    import re
+
+                    for field, row in value["source_field_review"].items():
+                        if (
+                            not isinstance(field, str)
+                            or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,79}(?:[.][A-Za-z][A-Za-z0-9_]{0,79})?", field)
+                            or not isinstance(row, dict)
+                        ):
+                            continue
+                        sample = row.get("example")
+                        if isinstance(sample, dict):
+                            sample = {
+                                k: v
+                                for k, v in sample.items()
+                                if k in {"keys", "url_host", "type", "length", "items", "example_type"}
+                                and (
+                                    type(v) is int
+                                    or v is None
+                                    or (isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,255}", v))
+                                    or (
+                                        k == "keys"
+                                        and isinstance(v, list)
+                                        and len(v) <= 12
+                                        and all(
+                                            isinstance(x, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", x) for x in v
+                                        )
+                                    )
+                                )
+                            }
+                        elif sample is not None and type(sample) not in (int, bool, float):
+                            continue
+                        result.setdefault("source_field_review", {})[field] = {
+                            "source": _detect_source_shape(value),
+                            "example": sample,
+                            "meaning": "Unconfirmed",
+                        }
+            return result
         if isinstance(value, list):
             return [project(child, depth + 1, key) for child in value]
         if value is None or type(value) in (bool, int, float):
             return value
         if isinstance(value, str):
+            if key == "video_dash_manifest" and len(value.encode("utf-8")) > 256 * 1024:
+                return None
             return _media_reference(value) if key in URL_KEYS else value
         raise ValueError("Evidence must contain JSON values only")
 
@@ -312,6 +449,9 @@ def sanitize_payload(payload: dict[str, Any], *, parser_version: str | None = No
     result = project(payload)
     provenance = project_graphql_provenance(payload)
     if provenance is not None:
+        # The proof replaces the raw envelope error. Replaying a retained error
+        # alongside that proof would project it a second time.
+        result.pop("error", None)
         result[PROVENANCE_KEY] = provenance
     from trr_backend.ingestion.public_reply_failure_diagnostics import DIAGNOSTICS_KEY, project_payload_diagnostics
 
@@ -338,7 +478,9 @@ class Evidence:
     ) -> Evidence:
         if not source_identity or not parser_version:
             raise ValueError("Source identity and parser version are required")
-        sanitized = sanitize_payload(payload, parser_version=parser_version)
+        sanitized = sanitize_payload(
+            payload, parser_version=parser_version, collect_post_fields=source_identity.startswith("instagram:post:")
+        )
         return cls(
             source_identity=source_identity,
             captured_at=datetime.fromisoformat(utc_timestamp(captured_at)),

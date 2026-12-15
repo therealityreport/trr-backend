@@ -17,6 +17,8 @@ import requests
 import trr_backend.socials.tiktok.scraper as tiktok_scraper_module
 from trr_backend.socials import social_season_analytics_impl as social_repo
 from trr_backend.socials.facebook.scraper import FacebookScrapeConfig, FacebookScraper
+from trr_backend.socials.instagram.post_details import metric_observations
+from trr_backend.socials.instagram.post_normalizer import normalize_instagram_post
 from trr_backend.socials.instagram.scraper import InstagramScraper
 from trr_backend.socials.instagram.scraper import ScrapeConfig as InstagramScrapeConfig
 from trr_backend.socials.threads.scraper import ThreadsScraper
@@ -2688,7 +2690,7 @@ def test_instagram_parse_post_node_preserves_xdt_queryable_fields() -> None:
     assert parsed.collaborators == ["hroien"]
 
 
-def test_instagram_parse_post_node_extracts_media_repost_count_camel_alias() -> None:
+def test_instagram_parse_post_node_keeps_camel_reshare_count_separate_from_reposts() -> None:
     scraper = InstagramScraper(cookies={})
     config = InstagramScrapeConfig(username="fallback-user")
     node = {
@@ -2698,7 +2700,7 @@ def test_instagram_parse_post_node_extracts_media_repost_count_camel_alias() -> 
         "media_type": 1,
         "taken_at": 1777379165,
         "user": {"pk": "61503085324", "username": "jographicss"},
-        "caption": {"text": "non-snake repost alias"},
+        "caption": {"text": "non-snake share alias"},
         "like_count": 3,
         "comment_count": 1,
         "image_versions2": {"candidates": [{"url": "https://cdn.test/repost.jpg", "height": 1800, "width": 1440}]},
@@ -2707,7 +2709,8 @@ def test_instagram_parse_post_node_extracts_media_repost_count_camel_alias() -> 
 
     parsed = scraper._parse_post_node(node, config)  # noqa: SLF001
 
-    assert parsed.media_repost_count == 9
+    assert parsed.media_repost_count is None
+    assert normalize_instagram_post(node).share_count == 9
 
 
 def test_instagram_parse_post_node_keeps_one_source_url_for_single_image_with_mixed_variants() -> None:
@@ -2761,7 +2764,7 @@ def test_instagram_parse_post_node_preserves_per_slide_urls_for_carousel_posts()
     assert parsed.thumbnail_url == "https://example.com/slide-1.jpg"
 
 
-def test_instagram_parse_post_node_extracts_compact_reel_views_and_reel_url() -> None:
+def test_instagram_parse_post_node_extracts_compact_reel_plays_and_reel_url() -> None:
     scraper = InstagramScraper(cookies={})
     config = InstagramScrapeConfig(username="fallback-user")
     node = {
@@ -2778,9 +2781,9 @@ def test_instagram_parse_post_node_extracts_compact_reel_views_and_reel_url() ->
 
     parsed = scraper._parse_post_node(node, config)  # noqa: SLF001
     assert parsed.post_type == "reel"
-    assert parsed.video_views == 13_700
-    assert parsed.video_views_observed == 13_700
-    assert parsed.video_views_source is not None
+    assert parsed.video_play_count == 13_700
+    assert parsed.video_views_observed is None
+    assert parsed.video_views_source is None
     assert parsed.url == "https://www.instagram.com/reel/DNvmHS0Yh50/"
 
 
@@ -2804,7 +2807,10 @@ def test_instagram_parse_post_node_extracts_nested_gallery_view_metric() -> None
     parsed = scraper._parse_post_node(node, config)  # noqa: SLF001
     assert parsed.video_views == 2151
     assert parsed.video_views_observed == 2151
-    assert parsed.video_views_source is not None
+    assert parsed.video_views_source == "node.clips_metadata.view_count"
+    assert normalize_instagram_post(node).video_view_count == 2151
+    metrics = metric_observations(node, observed_at="2026-11-30T00:00:00Z")
+    assert metrics["views"]["source"] == "clips_metadata.view_count"
 
 
 def test_instagram_fetch_post_info_falls_back_to_permalink_media_item_on_html(

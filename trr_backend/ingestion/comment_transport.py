@@ -521,12 +521,14 @@ class PublicRelayCommentSource:
         self,
         *,
         expected_count: int | None = None,
+        observe_selected_post: bool = False,
         fetcher_factory: Callable[..., Any] = _default_factory,
         timeout_ms: int = 45_000,
     ):
         if expected_count is not None and _count(expected_count) is None:
             raise ValueError("Expected comment count must be non-negative or unknown")
         self._expected_count, self._factory, self._timeout_ms = expected_count, fetcher_factory, timeout_ms
+        self._observe_selected_post = observe_selected_post
 
     def __call__(
         self,
@@ -604,6 +606,12 @@ class PublicRelayCommentSource:
         reply_retry_after = None
 
         def observe(kind, payload):
+            if kind == "public_post_counts":
+                if not self._observe_selected_post:
+                    raise CommentSourceError("Public post count capture requires selected Post Details")
+                _guard(source_observer, kind, payload)
+                return
+
             def retain():
                 nonlocal reply_retry_after
                 rejected_reply = kind == "graphql_replies" and native_child_rejection(payload)
@@ -691,6 +699,11 @@ class PublicRelayCommentSource:
                     strict_native_exhaustion=True,
                     public_relay_resume={"top": resume.top, "replies": resume.replies},
                     persisted_top_level_comments=parents,
+                    **(
+                        {"include_post_details": True, "observe_facebook_count": True}
+                        if self._observe_selected_post
+                        else {}
+                    ),
                 )
                 summary = _summary(result, expected=expected, from_root=resume.from_root, capped=False)
                 completed = set(

@@ -181,5 +181,4 @@ def test_missing_or_malformed_detail_count_cannot_become_a_default_zero(value):
         stage=Stage.DETAILS,
         target_key="post1",
     )
-    with pytest.raises(InvalidSourceError, match="coverage"):
-        validate_detail(parsed)
+    assert validate_detail(parsed)["comments_present"] is False

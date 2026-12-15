@@ -1,13 +1,14 @@
 {
   "metadata": {
     "name": "instagram-data-field-map",
-    "status": "phase_1_documentation_contract",
+    "status": "phased_contract_with_implemented_guest_post_details",
     "plan_reference": "/Users/thomashulihan/Projects/TRR/docs/codex/plans/2026-04-28-instagram-post-queryable-data-plan.md",
     "generated_on": "2026-04-28",
     "canonical_source_rule": "Repo-native Instagram source families are canonical. Apify names are adapter/reference aliases only.",
-    "comment_scope_rule": "latestComments, firstComment, and embedded snippets are not persisted and are not comment coverage."
+    "comment_scope_rule": "latestComments, firstComment and embedded snippets are post previews. Only verified discussion rows count as saved comments."
   },
   "classification_values": {
+    "private_jsonb_sidecar": "Observed structured data read through the admin catalog detail.",
     "normalized_scalar_column": "Durable scalar promoted into typed storage.",
     "child_table_row": "Repeatable or joinable data stored as rows.",
     "indexed_jsonb_diagnostic_column": "Structured diagnostic JSONB with a documented query owner/index.",
@@ -431,6 +432,31 @@
         ]
       },
       "notes": "Reported comments_count is source-reported post metadata, not saved comment coverage."
+    },
+    {
+      "id": "post.guest_details",
+      "entity": "post",
+      "canonical_field": "post_details",
+      "classification": "private_jsonb_sidecar",
+      "storage": "social.instagram_post_payloads.post_details",
+      "privacy": "service_role_private",
+      "session_dependence": "source observation",
+      "public_api": false,
+      "admin_api": true,
+      "source_field": "display_uri|is_dash_eligible|number_of_qualities|seo_canonical_url|seo_original_audio|user.profile_image_uri|image_versions2.additional_candidates|user.is_unpublished|commenting_disabled_for_viewer|if_is_crawler",
+      "adapter_aliases": {"apify_reference_adapter": ["fbLikeCount", "fbPlayCount", "fbCommentCount"]}
+    },
+    {
+      "id": "post.original_file_metadata",
+      "entity": "post",
+      "canonical_field": "file_metadata",
+      "classification": "private_jsonb_sidecar",
+      "storage": "social.instagram_post_payloads.file_metadata keyed by original SHA-256",
+      "privacy": "service_role_private",
+      "session_dependence": "none",
+      "public_api": false,
+      "admin_api": true,
+      "source_field": "original file tags and supplied manifest tracks"
     },
     {
       "id": "post.media_variants",

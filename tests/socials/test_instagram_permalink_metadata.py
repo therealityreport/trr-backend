@@ -46,7 +46,7 @@ def test_instagram_post_permalink_preserves_explicit_and_feed_fallback() -> None
 
 
 def test_fetch_permalink_media_item_parses_data_sjs_payload(monkeypatch: pytest.MonkeyPatch) -> None:
-    media_item = {"id": "media-1", "taken_at": 1739481600, "product_type": "clips"}
+    media_item = {"code": "DUHvBbEDhfw", "id": "media-1", "taken_at": 1739481600, "product_type": "clips"}
     payload = {
         "__bbox": {
             "result": {
@@ -182,7 +182,7 @@ def test_post_detail_excludes_ig_direct_badge_count_query() -> None:
 
 
 def test_fetch_permalink_media_item_supports_wrapped_data_sjs_payload() -> None:
-    media_item = {"id": "media-wrapped", "taken_at": 1739481600}
+    media_item = {"code": "DUHvBbEDhfw", "id": "media-wrapped", "taken_at": 1739481600}
     payload = {
         "__bbox": {
             "result": {
@@ -214,7 +214,7 @@ def test_fetch_permalink_media_item_supports_wrapped_data_sjs_payload() -> None:
 
 
 def test_fetch_permalink_media_item_uses_route_order_with_fallback() -> None:
-    media_item = {"id": "media-route", "taken_at": 1739481600}
+    media_item = {"code": "DUHvBbEDhfw", "id": "media-route", "taken_at": 1739481600}
     payload = {
         "__bbox": {
             "result": {
@@ -299,6 +299,7 @@ def test_fetch_instagram_facebook_crosspost_metadata_reads_post_root_graphql() -
                         "xdt_api__v1__media__shortcode__web_info": {
                             "items": [
                                 {
+                                    "code": "DVfQnTcjsCA",
                                     "fb_comment_count": 742,
                                     "fb_like_count": "1,234",
                                     "is_shared_to_fb": True,
@@ -342,6 +343,7 @@ def test_fetch_instagram_facebook_crosspost_metadata_ignores_anonymous_null_fiel
                     "xdt_api__v1__media__shortcode__web_info": {
                         "items": [
                             {
+                                "code": "DVfQnTcjsCA",
                                 "fb_comment_count": None,
                                 "fb_like_count": None,
                                 "is_shared_to_fb": None,
@@ -364,7 +366,7 @@ def test_fetch_instagram_facebook_crosspost_metadata_ignores_anonymous_null_fiel
 
 
 def test_fetch_instagram_facebook_crosspost_metadata_reads_inline_payload_doc_id() -> None:
-    media_item = {"fb_comment_count": 15, "is_shared_to_fb": True}
+    media_item = {"code": "DVfQnTcjsCA", "fb_comment_count": 15, "is_shared_to_fb": True}
     payload = {
         "__bbox": {
             "result": {

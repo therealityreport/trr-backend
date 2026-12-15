@@ -626,7 +626,8 @@ def test_rendered_dom_snapshot_comments_attach_indented_replies() -> None:
     assert comments[0].username == "bracketology.tv"
     assert comments[0].text == "Um, I actually think that vibes are pretty bad..?"
     assert comments[0].likes == 4
-    assert comments[0].reply_count == 1
+    assert comments[0].reply_count is None
+    assert comments[0].reply_count_observed == 1
     assert comments[0].replies[0].username == "champagne.roast"
     assert comments[0].replies[0].is_reply is True
     assert comments[0].replies[0].parent_comment_id == comments[0].comment_id
@@ -883,7 +884,8 @@ def test_public_relay_child_hydration_probes_zero_count_parent_when_enabled(monk
     assert metadata["page_cap_disabled"] is True
     assert metadata["parent_attempts"] == 1
     assert metadata["merged_replies"] == 1
-    assert parent.reply_count == 1
+    assert parent.reply_count == 0
+    assert parent.reply_count_observed == 1
     assert parent.replies[0].username == "champagne.roast"
 
 
@@ -1578,6 +1580,148 @@ def _relay_budget_page(nodes, *, child=False, more=True, cursor="next"):
             }
         },
     )
+
+
+@pytest.mark.parametrize(
+    ("grid_status", "public_only", "has_comments"),
+    [
+        (200, True, True),
+        (200, True, False),
+        (200, False, True),
+        (200, False, False),
+        (302, False, True),
+        (429, False, True),
+    ],
+)
+def test_bounded_public_relay_uses_document_likes_and_optional_reels_grid(
+    monkeypatch, grid_status, public_only, has_comments
+):
+    from trr_backend.socials.instagram.comments_scrapling import fetcher as module
+
+    shortcode = "AAAABC"
+    media_id = str(module._shortcode_to_media_id(shortcode))
+    target = {"code": shortcode, "pk": media_id}
+    bootstrap = {
+        "data": {
+            "xig_polaris_media": {
+                **target,
+                "if_not_gated_logged_out": {
+                    **target,
+                    "product_type": "clips",
+                    "user": {"username": "creator"},
+                    "media_repost_count": 4,
+                    "fbCommentCount": 0,
+                    "comment_count": 4 if has_comments else 0,
+                },
+                "comments_connection": {
+                    "edges": [
+                        {"node": {"pk": "101", "comment_like_count": 8}},
+                        {"node": {"pk": "102", "comment_like_count": 6}},
+                        {"node": {"pk": "999", "comment_like_count": 50}},
+                    ]
+                },
+            }
+        }
+    }
+    grid = {
+        "data": {
+            "xig_user_by_username": {
+                "username": "creator",
+                "polaris_clips_connection": {
+                    "edges": [
+                        {"node": {**target, "pk": "999", "play_count": 90000}},
+                        {"node": {**target, "play_count": 44740}},
+                    ]
+                },
+            }
+        }
+    }
+
+    def document(data):
+        return f'<script type="application/json" data-sjs>{json.dumps(data)}</script>'
+
+    def get(url, **_kwargs):
+        if url.endswith("/reels/"):
+            assert url == "https://www.instagram.com/creator/reels/"
+            return httpx.Response(grid_status, text=document(grid), request=httpx.Request("GET", url))
+        assert url == f"https://www.instagram.com/p/{shortcode}/"
+        return httpx.Response(
+            200,
+            text='"LSD",[],{"token":"fixture"}' + document(bootstrap),
+            request=httpx.Request("GET", url),
+        )
+
+    client = MagicMock()
+    client.cookies = httpx.Cookies()
+    client.get = AsyncMock(side_effect=get)
+    parents = [
+        _relay_budget_node("101", reply_count=None),
+        {**_relay_budget_node("102", reply_count=0), "comment_like_count": 0},
+    ]
+    responses = [_relay_budget_page(parents if has_comments else [], more=False)]
+    if has_comments:
+        responses.extend(
+            [
+                _relay_budget_page([_relay_budget_node("103", reply_count=None)], child=True, more=False),
+                _relay_budget_page([], child=True, more=False),
+            ]
+        )
+    for response in responses:
+        response.request = httpx.Request("POST", "https://www.instagram.com/graphql/query")
+    client.post = AsyncMock(side_effect=responses)
+    fetcher = module.InstagramCommentsScraplingFetcher(
+        cookies=[],
+        raw_cookies={},
+        browser_account_id=None,
+        public_only=public_only,
+    )
+    monkeypatch.setattr(module.httpx, "AsyncClient", lambda **_kwargs: _AsyncClientContext(client))
+    monkeypatch.setattr(module, "build_comments_async_client", lambda **_kwargs: _AsyncClientContext(client))
+    fetcher._pace_api_requests = AsyncMock(return_value=True)
+
+    async def run():
+        try:
+            return await fetcher.fetch_comments_for_shortcode(
+                shortcode,
+                max_comments=80,
+                fetch_replies=True,
+                expected_comment_count=3 if has_comments else 0,
+                load_strategy="public_relay",
+                verify_public_pagination=True,
+                observe_post_metrics=True,
+                observe_facebook_count=public_only,
+                include_post_details=public_only,
+            )
+        finally:
+            await fetcher.aclose()
+
+    result = asyncio.run(run())
+    assert result.fetch_reason == "pagination_complete" and not result.retryable
+    if has_comments:
+        first, second = result.comments
+        assert (first.likes, second.likes) == (8, 0)
+        assert first.reply_count is None and first.reply_count_observed == 1
+        assert len(first.replies) == 1 and first.replies[0].likes is None
+    else:
+        assert result.comments == []
+    assert result.post_metrics["media_repost_count"]["value"] == 4
+    assert "share_count" not in result.post_metrics
+    plays = result.post_metrics.get("video_play_count")
+    assert (plays["value"] if plays else None) == (44740 if grid_status == 200 else None)
+    if public_only:
+        assert result.post_details == bootstrap["data"]["xig_polaris_media"]["if_not_gated_logged_out"]
+        assert result.post_details_observed_at is not None
+        assert result.diagnostic_metadata["post_details_observed"] is True
+        assert "post_details" not in result.diagnostic_metadata["relay_comments"]
+        assert result.facebook_observation is not None
+        assert result.facebook_observation[:2] == (0, "fbCommentCount")
+        assert result.reported_comment_count == (4 if has_comments else 0)
+        coverage = result.diagnostic_metadata["public_comments"]
+        assert coverage["pagination_verified"] is True
+        assert coverage["target_gap_count"] == (1 if has_comments else 0)
+    else:
+        assert result.post_details is None
+    assert client.get.await_count == 2
 
 
 def _run_public_budget_sample(

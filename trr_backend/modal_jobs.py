@@ -279,6 +279,7 @@ _LEAN_IMAGE_LOCAL_DIRS: Final[tuple[tuple[str, str], ...]] = (
     (str(_BACKEND_ROOT / "scripts" / "sync"), "/root/scripts/sync"),
 )
 _SOCIAL_BROWSER_APT_PACKAGES: Final[tuple[str, ...]] = (
+    "ffmpeg",
     "libnss3",
     "libnspr4",
     "libatk1.0-0",

@@ -1,6 +1,6 @@
 # Instagram Data Contract
 
-Status: Phase 1 documentation contract for the Instagram queryable-data plan. This file is documentation-only. It does not approve schema, runner, migration, backfill, Python, or UI changes.
+This document describes the Instagram data contract. The logged-out Post Details section records the current implementation. The profile and relationship sections describe the original phased plan.
 
 Plan reference: `/Users/thomashulihan/Projects/TRR/docs/codex/plans/2026-04-28-instagram-post-queryable-data-plan.md`
 
@@ -8,10 +8,20 @@ Plan reference: `/Users/thomashulihan/Projects/TRR/docs/codex/plans/2026-04-28-i
 
 - Repo-native Instagram source families are the source of truth. Apify-style names are adapter/reference aliases only.
 - `latestComments`, `firstComment`, XDT embedded comment snapshots, and similar partial snippets are not persisted as comments, not stored in a child table, and not counted as comment coverage.
-- Full comment and reply payloads from the comments REST lane are the only persisted/queryable Instagram comment source.
+- Full verified comment pages from the comments REST and public Relay paths supply saved discussion rows. A paginated reply keeps its native parent ID.
 - Raw source payloads remain forensic data. Legacy raw columns are currently a transitional exposure risk; new raw/observation/profile diagnostic payloads must be private or admin/service-role only.
 - Viewer-session fields are diagnostics, not stable business facts. They must not drive public/admin product state unless a later plan explicitly promotes a specific field.
 - Following-list rows are in scope only for explicit `following` collection. Follower-list collection is out of scope.
+
+## Logged-out Post Details
+
+A selected Post Details task requires a matching permalink capture or a fresh retained capture of the same shortcode and native media ID. Listing, Comments and Media keep their own completion records. The admin catalog reports the platform count, the saved discussion and any difference separately.
+
+Each supplied count retains its field name and observation time. Likes, reported comments, views, video plays, Instagram plays, reposts and shares have independent values. Facebook comments, likes and plays use explicit crosspost fields or a matching Facebook comment notice. Missing observations display as Unknown. An observed zero is a count.
+
+The service-role-only `social.instagram_post_payloads.post_details` holds caption metadata, source previews, tag coordinates, people, location, topics, label and sponsorship data, audio credits, asset alternatives and reviewed source flags. The admin detail also includes supplied `display_uri`, `is_dash_eligible`, `number_of_qualities`, `seo_canonical_url`, `seo_original_audio`, `user.profile_image_uri` and `image_versions2.additional_candidates`. Explicit nulls remain visible. The three guest flags are source observations and do not establish account or viewer state.
+
+Post Details inventories asset links. Media downloads the selected originals, covers, audio and subtitle tracks and reads available file metadata. Private `file_metadata` records are keyed by SHA-256. They may include EXIF GPS, IPTC Special Instructions (including FBMD), XMP, embedded credits and container or stream tags. Identical bytes share an original. Admin Post Details reads this sidecar.
 
 ## Source Families
 
@@ -110,7 +120,7 @@ Following relationships are planned as Instagram profile relationships, not post
 
 ## Comment Field Contract
 
-The current full comment path is `comments_rest` through the comments Scrapling lane and `social.instagram_comments`.
+Verified full pages from the comments REST lane and logged-out Relay populate `social.instagram_comments`.
 
 | Canonical field family | Source fields | Storage target | API exposure | Notes |
 | --- | --- | --- | --- | --- |
@@ -119,7 +129,7 @@ The current full comment path is `comments_rest` through the comments Scrapling 
 | Author identity | `user.pk`, `user.id`, `user.username`, `owner.id`, `owner.username`, `ownerUsername`, `ownerId` | `username`, `user_id` | Public/admin curated | Adapter aliases map to the same author fields. |
 | Author avatar/verification | `ownerProfilePicUrl`, `ownerProfilePicUrlHd`, `owner.profile_pic_url`, `user.profile_pic_url`, `owner.is_verified`, `user.is_verified` | `author_profile_pic_url`, `hosted_author_profile_pic_url`, `author_is_verified` | Public/admin curated | Hosted avatar is mirror metadata. |
 | Comment text/time | `text`, `created_at`, `timestamp` | `text`, `created_at`, `scraped_at` | Public/admin curated | Deleted/missing lifecycle fields are admin-operational. |
-| Likes/reply count | `comment_like_count`, `like_count`, `likesCount`, `child_comment_count`, `repliesCount` | `likes`, `reply_count` | Public/admin curated | Counts are source-reported snapshot values. |
+| Likes/reply count | `comment_like_count`, `like_count`, `likesCount`, `child_comment_count`, `repliesCount` | `likes`, `reply_count`, `raw_data.instagram_comment_source_counts` | Nullable counts on the comments profile API | The public comments worker fills absent likes from the matching comment ID in the public post document. An explicit zero is an observation. Missing values retain previous observations. Count saved replies through the persisted parent links. |
 | Comment media | optional media nodes, `media_urls` | `media_urls`, hosted mirror fields | Public/admin curated for URLs; admin for mirror status | Only when present in full comments payloads. |
 | Pagination | `has_more_comments`, `has_more_headload_comments`, `next_min_id`, `next_max_id`, `has_more_tail_child_comments`, `next_min_child_cursor` | Job/run metadata and API pagination | Admin-only for raw cursors unless needed by client | Repeated cursor/page cap/deadline failures must be classified. |
 
@@ -128,6 +138,18 @@ Instagram explicitly ended the top-level pages and every reply thread was verifi
 A row cap, open cursor, or unresolved reply leaves coverage partial. The reported
 total and saved inventory remain separate. Missing-row classification requires
 verified pagination and agreement between reported and fetched totals.
+
+Bounded public single-post runs can retain `video_play_count`,
+`media_repost_count`, and `share_count` as individual observations under
+`raw_data.instagram_public_post_metrics`. Each observed count has a source and
+timestamp. If the permalink does not supply a reel's play count, the worker can
+check the creator's public Reels grid once and match the shortcode and media ID.
+Omitted counters stay unknown when no earlier observation exists. The profile
+API returns reel plays separately from views, reposts, and shares.
+
+Instagram's post document uses `media_repost_count` for reposts and
+`reshare_count` for the Share button. Public runs read both counters from the
+logged-out post document and match the shortcode and media ID before saving.
 
 ## Adapter Alias Rules
 
