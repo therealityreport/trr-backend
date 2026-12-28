@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -11,6 +12,8 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
 import requests
 from bs4 import BeautifulSoup, Tag
+
+from trr_backend.scraping.scrapling_extractor import extract_records, has_extractor
 
 _DEFAULT_HEADERS = {
     "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -179,13 +182,67 @@ def _best_image_src_from_tag(image_tag: Tag | None) -> str | None:
     )
 
 
+def _structured_page_fields(soup: BeautifulSoup, page_url: str, *, types: tuple[str, ...]) -> dict[str, str | None]:
+    # Send only public schema markup, never forms or scripts with application state.
+    scripts = soup.select('script[type="application/ld+json"]')
+    if not scripts:
+        return {}
+    markup = "".join(str(tag) for tag in scripts)
+    if has_extractor():
+        records = extract_records("metadata", markup, url=page_url)
+    else:
+        records = []
+        if len(markup.encode("utf-8")) > 8 * 1024 * 1024:
+            return {}
+        for script in scripts:
+            try:
+                records.append({"syntax": "json-ld", "data": json.loads(script.string or "")})
+            except (ValueError, RecursionError):
+                continue
+    for row in records:
+        data = row.get("data")
+        if row.get("syntax") != "json-ld" or not isinstance(data, dict):
+            continue
+        nodes = data.get("@graph", [data])
+        if not isinstance(nodes, list):
+            continue
+        for node in nodes:
+            if not isinstance(node, dict) or node.get("@type") not in types:
+                continue
+            try:
+                url = _first_non_empty(node.get("url"), node.get("mainEntityOfPage"))
+                if url and _canonicalize_url(urljoin(page_url, url)) != _canonicalize_url(page_url):
+                    continue
+                image = node.get("image")
+                if isinstance(image, list):
+                    image = next(iter(image), None)
+                if isinstance(image, dict):
+                    image = _first_non_empty(image.get("url"), image.get("contentUrl"))
+                image = _first_non_empty(image, node.get("thumbnailUrl"))
+                if image:
+                    image = _canonicalize_url(urljoin(page_url, image))
+                    parsed = urlparse(image)
+                    if parsed.scheme not in ("https", "http") or not parsed.hostname or parsed.username is not None:
+                        image = None
+            except ValueError:
+                continue
+            return {
+                "title": _first_non_empty(node.get("name"), node.get("headline")),
+                "description": _first_non_empty(node.get("description")),
+                "image": image,
+            }
+    return {}
+
+
 def _extract_page_featured_image(soup: BeautifulSoup, page_url: str) -> str | None:
     image_url = _first_non_empty(
         _meta_content(soup, property_name="og:image"),
         _meta_content(soup, name="twitter:image"),
     )
     if not image_url:
-        return None
+        return _structured_page_fields(
+            soup, page_url, types=("TVSeries", "Person", "Article", "NewsArticle", "VideoObject", "WebPage")
+        ).get("image")
     return _canonicalize_url(urljoin(page_url, image_url))
 
 
@@ -932,13 +989,21 @@ def parse_show_page(show_url: str) -> dict[str, Any]:
         _extract_text(soup.find("p")),
     )
 
+    images = _collect_image_candidates(soup, fetched.url, show_title=title)
+    if not title or not description or not images:
+        fields = _structured_page_fields(soup, fetched.url, types=("TVSeries", "TVShow", "WebPage"))
+        title = title or fields.get("title")
+        description = description or fields.get("description")
+        if not images and fields.get("image"):
+            images.append({"url": fields["image"], "alt": "Show image", "width": None, "height": None})
+
     return {
         "canonical_url": fetched.url,
         "title": title,
         "description": description,
         "airs_text": _extract_airs_text(soup),
         "person_urls": _collect_person_urls(soup, fetched.url),
-        "image_candidates": _collect_image_candidates(soup, fetched.url, show_title=title),
+        "image_candidates": images,
     }
 
 
@@ -1053,6 +1118,12 @@ def parse_person_page(
     )
     if hero_image:
         hero_image = _canonicalize_url(urljoin(fetched.url, hero_image))
+
+    if not title or not bio or not hero_image:
+        fields = _structured_page_fields(soup, fetched.url, types=("Person", "ProfilePage"))
+        title = title or fields.get("title")
+        bio = bio or fields.get("description")
+        hero_image = hero_image or fields.get("image")
 
     if include_related_content:
         raw_videos = _collect_video_items(soup, fetched.url)

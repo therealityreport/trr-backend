@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import time
 from collections.abc import Mapping
@@ -7,6 +8,8 @@ from typing import Any
 from urllib.parse import quote
 
 import requests
+
+from trr_backend.scraping.scrapling_extractor import extract_records
 
 LOGOPEDIA_API_URL = "https://logos.fandom.com/api.php"
 DEFAULT_CONNECT_TIMEOUT_SECONDS = 5.0
@@ -258,36 +261,54 @@ def fetch_logopedia_logo_candidates(
     seen_urls: set[str] = set()
 
     for title in ordered_titles:
-        payload = _fetch_json_with_retry(
-            session=session,
-            params={
-                "action": "query",
-                "format": "json",
-                "prop": "imageinfo",
-                "generator": "images",
-                "titles": title,
-                "gimlimit": 50,
-                "iiprop": "url|size|mime",
-            },
-            timeout_seconds=timeout_seconds,
-        )
+        params = {
+            "action": "query",
+            "format": "json",
+            "formatversion": 2,
+            "prop": "imageinfo",
+            "generator": "images",
+            "titles": title,
+            "gimlimit": 50,
+            "iiprop": "url|size|mime",
+        }
+        cursors: set[str] = set()
+        for _ in range(5):  # Bound discovery even when the server repeats or cycles cursors.
+            try:
+                payload = _fetch_json_with_retry(session=session, params=params, timeout_seconds=timeout_seconds)
+            except LogopediaRequestError:
+                if not cursors or not all_candidates:
+                    raise
+                break  # A failed extra page must not discard already-ranked files.
+            query = payload.get("query")
+            pages = query.get("pages") if isinstance(query, Mapping) else None
+            if isinstance(pages, Mapping):
+                records = list(pages.values())
+            elif isinstance(pages, list):
+                # MediaWiki formatversion=2. Keep the native list if the optional
+                # offline parser is missing or cannot represent the whole batch.
+                parsed = extract_records("mediawiki", json.dumps(payload), url=LOGOPEDIA_API_URL)
+                records = parsed if len(parsed) == len(pages) else pages
+            else:
+                records = []
+            for page in records:
+                if isinstance(page, Mapping):
+                    for url in _extract_image_candidates(page):
+                        if url not in seen_urls:
+                            seen_urls.add(url)
+                            all_candidates.append(url)
 
-        query = payload.get("query") if isinstance(payload, Mapping) else None
-        pages = query.get("pages") if isinstance(query, Mapping) else None
-        if not isinstance(pages, Mapping):
-            continue
-
-        page_candidates: list[str] = []
-        for page in pages.values():
-            if not isinstance(page, Mapping):
-                continue
-            page_candidates.extend(_extract_image_candidates(page))
-
-        for url in page_candidates:
-            if url in seen_urls:
-                continue
-            seen_urls.add(url)
-            all_candidates.append(url)
+            more = payload.get("continue")
+            if not isinstance(more, Mapping):
+                break
+            cursor = more.get("gimcontinue")
+            if not isinstance(cursor, str) or not cursor or cursor in cursors:
+                break
+            cursors.add(cursor)
+            params = {**params, "gimcontinue": cursor}
+            if isinstance(more.get("continue"), str):
+                params["continue"] = more["continue"]
+            else:
+                params.pop("continue", None)
 
     if not all_candidates:
         raise LogopediaNoFilesError("logopedia_no_files")
