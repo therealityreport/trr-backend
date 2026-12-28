@@ -82,6 +82,7 @@ def test_portable_person_keeps_hero_and_rejects_non_http(monkeypatch: pytest.Mon
         "Bio",
         "https://www.bravotv.com/hero.jpg",
     )
+    assert soup.meta is not None
     soup.meta.decompose()
     assert bravo_parser._extract_page_featured_image(soup, _URL) is None
 

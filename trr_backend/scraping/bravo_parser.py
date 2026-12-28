@@ -182,9 +182,7 @@ def _best_image_src_from_tag(image_tag: Tag | None) -> str | None:
     )
 
 
-def _structured_page_fields(
-    soup: BeautifulSoup, page_url: str, *, types: tuple[str, ...]
-) -> dict[str, str | None]:
+def _structured_page_fields(soup: BeautifulSoup, page_url: str, *, types: tuple[str, ...]) -> dict[str, str | None]:
     # Send only public schema markup, never forms or scripts with application state.
     scripts = soup.select('script[type="application/ld+json"]')
     if not scripts:

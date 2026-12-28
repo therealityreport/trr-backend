@@ -304,7 +304,7 @@ def _parse_atom_items(payload: str, feed_url: str) -> list[dict[str, Any]]:
             continue
         published = row.get("published") or row.get("updated")
         try:
-            date = datetime.fromisoformat(published)
+            date = datetime.fromisoformat(published if isinstance(published, str) else "")
             if date.tzinfo is None:
                 date = date.replace(tzinfo=UTC)
             published_at = date.astimezone(UTC).isoformat().replace("+00:00", "Z")
