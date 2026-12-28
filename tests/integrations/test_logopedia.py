@@ -71,3 +71,32 @@ def test_fetch_logopedia_logo_candidates_retries_timeout_then_raises_timeout_rea
         fetch_logopedia_logo_candidates("Bravo", session=session)
 
     assert session.get.call_count == 2
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_format_v2_pagination_and_repeated_cursor(available: bool) -> None:
+    from trr_backend.integrations import logopedia as logos
+
+    def page(n: int) -> dict:
+        return {"title": f"File:{n}.svg", "imageinfo": [{"url": f"https://example.org/{n}.svg"}]}
+
+    more = {"continue": "-||", "gimcontinue": "a", "action": "unexpected"}
+    batches = [
+        {"query": {"pages": [page(1)]}, "continue": more},
+        {"query": {"pages": [page(1), page(2)]}, "continue": more},
+    ]
+    with (
+        patch.object(logos, "_candidate_titles", return_value=["Bravo"]),
+        patch.object(logos, "_fetch_titles_via_search", return_value=[]),
+        patch.object(logos, "_fetch_json_with_retry", side_effect=batches) as fetch,
+        patch.object(
+            logos, "extract_records", side_effect=[[page(1)], [page(1), page(2)]] if available else [[], []]
+        ) as parse,
+    ):
+        assert fetch_logopedia_logo_candidates("Bravo") == ["https://example.org/1.svg", "https://example.org/2.svg"]
+    assert parse.call_count == 2
+    assert parse.call_args.args[0] == "mediawiki"
+    assert fetch.call_count == 2
+    assert all(call.kwargs["params"]["formatversion"] == 2 for call in fetch.call_args_list)
+    assert fetch.call_args.kwargs["params"]["gimcontinue"] == "a"
+    assert fetch.call_args.kwargs["params"]["action"] == "query"

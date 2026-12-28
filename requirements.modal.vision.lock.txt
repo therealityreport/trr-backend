@@ -125,6 +125,10 @@ fastapi==0.162.2
     # via
     #   -r requirements.modal.lean.in
     #   sentry-sdk
+feedparser==6.0.14
+    # via -r requirements.modal.lean.in
+feedparser-sgmllib==2.2.0
+    # via feedparser
 filelock==4.2.9
     # via
     #   gdown

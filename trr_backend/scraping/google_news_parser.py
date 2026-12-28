@@ -6,13 +6,15 @@ import html
 import re
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Sequence
-from datetime import UTC
+from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import parse_qsl, quote_plus, urlencode, urljoin, urlparse, urlunparse
 
 import requests
 from bs4 import BeautifulSoup, Tag
+
+from trr_backend.scraping.scrapling_extractor import extract_records
 
 _DEFAULT_HEADERS = {
     "accept": "application/rss+xml,application/xml;q=0.9,text/xml;q=0.8,*/*;q=0.5",
@@ -288,11 +290,50 @@ def _enrich_items_with_canonical_urls(
     return (resolved_count, probes, errors)
 
 
-def parse_rss_items(xml_text: str) -> list[dict[str, Any]]:
+def _parse_atom_items(payload: str, feed_url: str) -> list[dict[str, Any]]:
+    items = []
+    for index, row in enumerate(extract_records("feed", payload, url=feed_url, limit=500)):
+        try:
+            link = _http_url(row.get("url"))
+            if not link or urlparse(link).username is not None:
+                continue
+            source = _http_url(row.get("publisher_url"))
+            if source and urlparse(source).username is not None:
+                continue
+        except ValueError:
+            continue
+        published = row.get("published") or row.get("updated")
+        try:
+            date = datetime.fromisoformat(published)
+            if date.tzinfo is None:
+                date = date.replace(tzinfo=UTC)
+            published_at = date.astimezone(UTC).isoformat().replace("+00:00", "Z")
+        except (TypeError, ValueError, OverflowError):
+            published_at = None
+        items.append(
+            {
+                "headline": row.get("title") if isinstance(row.get("title"), str) else None,
+                "article_url": link,
+                "canonical_article_url": normalize_article_url(link),
+                "published_at": published_at,
+                "publisher_name": row.get("publisher_name") if isinstance(row.get("publisher_name"), str) else None,
+                "publisher_url": source,
+                "publisher_domain": urlparse(source or link).netloc.lower().removeprefix("www."),
+                "summary": None,
+                "image_url": None,
+                "feed_rank": index,
+            }
+        )
+    return items
+
+
+def parse_rss_items(xml_text: str, *, feed_url: str = "https://news.google.com/") -> list[dict[str, Any]]:
     payload = (xml_text or "").strip()
     if not payload:
         return []
     root = ET.fromstring(payload)
+    if _local_name(root.tag) == "feed":
+        return _parse_atom_items(payload, feed_url)
     channel = next((child for child in list(root) if _local_name(child.tag) == "channel"), None)
     if channel is None:
         return []
@@ -437,7 +478,7 @@ def fetch_google_news(
             heartbeat_cb()
         attempted_feeds.append(candidate)
         try:
-            items = parse_rss_items(_fetch_rss(candidate, timeout=timeout))
+            items = parse_rss_items(_fetch_rss(candidate, timeout=timeout), feed_url=candidate)
         except (ET.ParseError, requests.RequestException) as exc:
             errors.append(f"{candidate}: {exc}")
             continue
@@ -471,7 +512,7 @@ def fetch_google_news(
     fallback_url = build_search_rss_url(show_name, show_aliases)
     attempted_feeds.append(fallback_url)
     try:
-        fallback_items = parse_rss_items(_fetch_rss(fallback_url, timeout=timeout))
+        fallback_items = parse_rss_items(_fetch_rss(fallback_url, timeout=timeout), feed_url=fallback_url)
     except (ET.ParseError, requests.RequestException) as exc:
         errors.append(f"{fallback_url}: {exc}")
         raise RuntimeError("Failed to fetch Google News RSS feed") from exc

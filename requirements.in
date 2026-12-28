@@ -9,6 +9,7 @@ gspread>=6.0.0
 google-auth>=2.30.0
 google-auth-oauthlib>=1.2.0
 beautifulsoup4>=4.12.0
+feedparser==6.0.14
 tenacity>=8.2.0
 numpy==1.26.4
 
