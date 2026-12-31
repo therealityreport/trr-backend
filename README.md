@@ -62,6 +62,10 @@ The TRR Backend Data Pipeline is a Supabase-first data processing system that tr
    make doctor
    ```
 
+## Local push checks and GitHub CI
+
+See [backend CI](docs/ci.md) to install the optional Git hook, check a commit, or compare runner time.
+
 ## 🧰 DB Sync Scripts
 
 These scripts read the list of shows from `core.shows` (Supabase) and update tables directly. They load `.env` from the repo root.
