@@ -369,7 +369,10 @@ def test_runtime_revalidates_and_discards_malicious_child_diagnostic(monkeypatch
 )
 def test_activity_timeout_or_output_overflow_kills_and_reaps(monkeypatch, script, error_code):
     monkeypatch.setenv(runtime.COORDINATOR_ENABLED, "true")
-    monkeypatch.setattr(runtime, "ACTIVITY_TIMEOUT_SECONDS", 0.2)
+    # Only the timeout case should race the clock. Let the output-limit
+    # child start even when other tests are competing for CPU.
+    timeout = 0.2 if error_code == "activity_timeout" else 10.0
+    monkeypatch.setattr(runtime, "ACTIVITY_TIMEOUT_SECONDS", timeout)
     actual_popen = subprocess.Popen
     children = []
 
