@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -24,9 +25,18 @@ def test_ci_enforces_the_selected_v4_backend_contract() -> None:
     jobs = workflow["jobs"]
 
     typecheck = jobs["typecheck"]
-    assert typecheck["name"] == "Pyright"
+    assert typecheck["name"] == "Pyright / ${{ matrix.group }}"
     assert "continue-on-error" not in typecheck
-    assert _step_run(typecheck, "Pyright") == "pyright --threads"
+    assert typecheck["strategy"]["fail-fast"] is False
+    groups = typecheck["strategy"]["matrix"]["include"]
+    roots = [root for group in groups for root in json.loads(group["roots"])]
+    project = (_WORKFLOW_PATH.parents[2] / "pyrightconfig.json").read_text()
+    config = json.loads("\n".join(line for line in project.splitlines() if not line.lstrip().startswith("//")))
+    assert sorted(roots) == sorted(config["include"])
+    assert _step(typecheck, "Pyright")["env"]["ROOTS"] == "${{ matrix.roots }}"
+    check = _step_run(typecheck, "Pyright")
+    assert '{"extends":"./pyrightconfig.json","include":%s}' in check
+    assert "pyright --project .ci-pyright.json --threads --stats" in check
     assert "pyright==1.1.414" in _step_run(typecheck, "Install dependencies")
 
     py312_canary = jobs["test-py312-canary"]

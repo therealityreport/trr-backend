@@ -164,7 +164,15 @@ jobs:
 
 
   typecheck:
-    name: Pyright
+    name: Pyright / ${{ matrix.group }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: runtime
+            roots: '["api", "trr_backend"]'
+          - group: tooling
+            roots: '["scripts", "tests"]'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -190,7 +198,12 @@ jobs:
           uv pip install --system pyright==1.1.414
 
       - name: Pyright
-        run: pyright --threads
+        env:
+          ROOTS: ${{ matrix.roots }}
+        run: |
+          # Inherit all settings and frozen-file exclusions from the same project.
+          printf '{"extends":"./pyrightconfig.json","include":%s}\n' "$ROOTS" > .ci-pyright.json
+          pyright --project .ci-pyright.json --threads --stats
 
 
   modal-locks:
