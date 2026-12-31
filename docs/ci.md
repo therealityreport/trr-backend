@@ -41,9 +41,24 @@ checkout is dirty. Only push trusted code. Tests execute with your local permiss
 
 Pull requests and main run the API suite, environment and dependency checks, Pyright, Ruff, Python 3.12
 canary, Modal lock checks and full offline suite. The separate Secret Scan also runs weekly. New PR
-revisions cancel superseded CI for that PR. Main runs remain independent. The full offline job runs
-ingestion and scripts in parallel with their exact complement on one runner. Both processes finish and
-report logs and timings. Either failure fails the step. The job retains its existing advisory status.
+revisions cancel superseded CI for that PR. Main runs remain independent. The full offline suite runs in six parallel jobs, each
+with two pytest processes and separate caches. The slow worker shutdown module uses complementary
+filters. Other ingestion tests and scripts have dedicated processes. Remaining files are balanced
+using recorded durations and source sizes. Keep discovery in sync with `pytest.ini`. Both processes
+finish and report logs and timings. Either failure fails the step. The jobs retain their advisory
+status, with fail-fast disabled so every partition reports. Both blocking Pyright jobs inherit the same project settings and exclusions.
+The CI contract test checks that their roots cover each project include exactly once. The separate operator lock check uses a fresh environment without browser data.
+
+The [main run after #209](https://github.com/therealityreport/trr-backend/actions/runs/52895395289)
+took 340 seconds including queue time and 10.30 aggregate runner minutes. The offline job took
+333 seconds and passed 9,987 tests. Compare the sum of passed and skipped counts across all lanes.
+The shutdown filters also report each other's cases as deselected, so raw deselection totals overlap.
+
+The [first parallel run](https://github.com/therealityreport/trr-backend/actions/runs/52906405166)
+took 160 seconds and 13.77 runner minutes. After fixing stale finalization mocks and installing
+video tools only for the ingestion fixture, the [next run](https://github.com/therealityreport/trr-backend/actions/runs/52907668466)
+took 130 seconds and 11.53 runner minutes. Both passed 9,994 offline tests with 1,318 skipped.
+Pyright accounted for 122 seconds of the second run, prompting the split into two jobs.
 
 With authenticated `gh`, supply the numeric IDs from the Actions URLs, including separate workflows
 when comparing total usage.
@@ -85,12 +100,12 @@ version before replacing it. Never overwrite a custom hook.
 
 ### Early 3.11 patches
 
-Python 3.11.0 through 3.11.4 cannot install the patched Soup Sieve release. Prefer the pinned
-Python patch for all environments. If you must reproduce an existing early 3.11 setup, the
-following compatibility command retains its previous Soup Sieve version and the rest of the
-backend lock. That older parser has known advisories. Keep it isolated from untrusted input and
-do not use this override to generate or deploy the shared locks.
+Python 3.11.0 through 3.11.4 cannot install the patched Soup Sieve release. Use a separate
+interpreter for the backend on those hosts. Leave the system Python and any older environments intact.
+Choose a new environment path if the example already exists.
 
 ```sh
-printf '%s\n' 'soupsieve==2.10' | uv pip install --python .venv/bin/python --overrides - -r requirements.lock.txt
+uv venv --python 3.11.18 .venv-patched
+uv pip sync --python .venv-patched/bin/python requirements.lock.txt
+uv pip check --python .venv-patched/bin/python
 ```

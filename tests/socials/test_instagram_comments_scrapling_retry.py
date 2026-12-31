@@ -4045,6 +4045,7 @@ def test_select_comments_proxy_decodo_sticky_session(monkeypatch) -> None:
 
 def test_job_runner_uses_shard_proxy_session_only_when_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
     from trr_backend.repositories import social_season_analytics as repo
+    from trr_backend.socials.control_plane import run_lifecycle
     from trr_backend.socials.instagram.comments_scrapling import job_runner as jr
     from trr_backend.socials.instagram.comments_scrapling.persistence import PersistedInstagramComments
 
@@ -4091,7 +4092,12 @@ def test_job_runner_uses_shard_proxy_session_only_when_enabled(monkeypatch: pyte
     monkeypatch.setattr(repo, "_job_claim_write_scope", lambda *_args, **_kwargs: nullcontext(True))
     monkeypatch.setattr(repo, "_emit_job_progress", lambda *a, **k: None)
     monkeypatch.setattr(repo, "_finish_job", lambda *a, **k: True)
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+
+    finalize = MagicMock(side_effect=[{"finalize_deferred": True}, None, None, None])
+    monkeypatch.setattr(run_lifecycle, "finalize_run_status", finalize)
+    clock = MagicMock(wraps=time)
+    clock.sleep = MagicMock()
+    monkeypatch.setattr(jr, "time", clock)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(jr.pg, "db_connection", lambda **_kwargs: nullcontext(MagicMock()))
@@ -4136,11 +4142,21 @@ def test_job_runner_uses_shard_proxy_session_only_when_enabled(monkeypatch: pyte
         jr.run_instagram_comments_scrapling_job(shard_session_job, worker_id="test-worker")
 
     assert selected_session_keys == ["testaccount", "testaccount", "bravotv:comments:2"]
+    clock.sleep.assert_called_once_with(2.0)
+    assert finalize.call_count == 4
+    assert finalize.call_args_list[1].kwargs == {"force_recompute": True}
 
 
 # ---------------------------------------------------------------------------
 # Partial-progress persistence (job_runner integration)
 # ---------------------------------------------------------------------------
+
+
+def _isolate_run_finalization(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The runner resolves this through its lifecycle proxy, outside the legacy repository facade.
+    from trr_backend.socials.control_plane import run_lifecycle
+
+    monkeypatch.setattr(run_lifecycle, "finalize_run_status", lambda *a, **k: None)
 
 
 def _fake_comments_session() -> MagicMock:
@@ -4557,7 +4573,7 @@ def test_job_runner_completion_health_gap_requeues_canary_shortcodes(
     monkeypatch.setattr(
         repo, "_finish_job", lambda job_id, **kwargs: finish_calls.append({"job_id": job_id, **kwargs}) or True
     )
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(repo, "_update_job_config", lambda job_id, **kwargs: config_updates.append(dict(kwargs)))
@@ -5038,7 +5054,7 @@ def test_job_runner_tracks_isolated_post_auth_failure_for_retry(monkeypatch: pyt
         "_finish_job",
         lambda job_id, **kwargs: finish_calls.append({"job_id": job_id, **kwargs}) or True,
     )
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(jr.pg, "db_connection", lambda **_kwargs: nullcontext(MagicMock()))
@@ -5124,7 +5140,7 @@ def test_job_runner_fails_immediately_on_target_browser_session_invalidation(
         "_finish_job",
         lambda job_id, **kwargs: finish_calls.append({"job_id": job_id, **kwargs}) or True,
     )
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
 
@@ -5230,7 +5246,7 @@ def test_job_runner_stops_post_auth_failures_at_circuit_limit(monkeypatch: pytes
     monkeypatch.setattr(
         repo, "_finish_job", lambda job_id, **kwargs: finish_calls.append({"job_id": job_id, **kwargs}) or True
     )
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(repo, "_update_job_config", lambda *a, **k: None)
@@ -5341,7 +5357,7 @@ def test_comments_job_runner_stops_before_targets_when_warmup_has_no_cookies(
     monkeypatch.setattr(
         repo, "_finish_job", lambda job_id, **kwargs: finish_calls.append({"job_id": job_id, **kwargs}) or True
     )
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_job_claim_write_scope", lambda *_args, **_kwargs: nullcontext(True))
     monkeypatch.setattr(repo, "_touch_job_heartbeat", lambda *_args, **_kwargs: True)
@@ -5452,7 +5468,7 @@ def test_comments_job_runner_continues_after_endpoint_probe_auth_blocked(
     monkeypatch.setattr(
         repo, "_finish_job", lambda job_id, **kwargs: finish_calls.append({"job_id": job_id, **kwargs}) or True
     )
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(repo, "_touch_job_heartbeat", lambda *_args, **_kwargs: True)
@@ -5558,7 +5574,7 @@ def test_comments_job_runner_skips_duplicate_public_replay_after_auth_block(
     monkeypatch.setattr(
         repo, "_finish_job", lambda job_id, **kwargs: finish_calls.append({"job_id": job_id, **kwargs}) or True
     )
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(repo, "_touch_job_heartbeat", lambda *_args, **_kwargs: True)
@@ -5672,7 +5688,7 @@ def test_comments_job_runner_blocks_browser_session_invalidation_before_rendered
     monkeypatch.setattr(
         repo, "_finish_job", lambda job_id, **kwargs: finish_calls.append({"job_id": job_id, **kwargs}) or True
     )
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(repo, "_touch_job_heartbeat", lambda *_args, **_kwargs: True)
@@ -5786,7 +5802,7 @@ def test_comments_job_runner_continues_collaborator_fetch_after_endpoint_html_ch
     monkeypatch.setattr(
         repo, "_finish_job", lambda job_id, **kwargs: finish_calls.append({"job_id": job_id, **kwargs}) or True
     )
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(repo, "_touch_job_heartbeat", lambda *_args, **_kwargs: True)
@@ -5900,7 +5916,7 @@ def test_comments_job_runner_continues_direct_fetch_after_endpoint_html_challeng
     monkeypatch.setattr(
         repo, "_finish_job", lambda job_id, **kwargs: finish_calls.append({"job_id": job_id, **kwargs}) or True
     )
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(repo, "_touch_job_heartbeat", lambda *_args, **_kwargs: True)
@@ -6000,7 +6016,7 @@ def test_comments_job_runner_config_schema_only_skips_endpoint_probe(
     monkeypatch.setattr(
         repo, "_finish_job", lambda job_id, **kwargs: finish_calls.append({"job_id": job_id, **kwargs}) or True
     )
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(jr.pg, "db_connection", lambda **_kwargs: nullcontext(MagicMock()))
@@ -6116,7 +6132,7 @@ def test_comments_job_runner_preserves_prior_retry_progress_when_endpoint_probe_
     monkeypatch.setattr(
         repo, "_finish_job", lambda job_id, **kwargs: finish_calls.append({"job_id": job_id, **kwargs}) or True
     )
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(repo, "_touch_job_heartbeat", lambda *_args, **_kwargs: True)
@@ -6224,7 +6240,7 @@ def test_comments_job_runner_continues_after_endpoint_probe_transport_block(
     monkeypatch.setattr(
         repo, "_finish_job", lambda job_id, **kwargs: finish_calls.append({"job_id": job_id, **kwargs}) or True
     )
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(repo, "_touch_job_heartbeat", lambda *_args, **_kwargs: True)
@@ -6292,7 +6308,7 @@ def test_comments_job_runner_retries_raw_warmup_transport_error(
     monkeypatch.setattr(
         repo, "_finish_job", lambda job_id, **kwargs: finish_calls.append({"job_id": job_id, **kwargs}) or True
     )
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_job_claim_write_scope", lambda *_args, **_kwargs: nullcontext(True))
     monkeypatch.setattr(repo, "_touch_job_heartbeat", lambda *_args, **_kwargs: True)
@@ -6425,7 +6441,7 @@ def test_job_runner_partial_progress_persists_before_error(monkeypatch: pytest.M
     monkeypatch.setattr(
         repo, "_finish_job", lambda job_id, **kwargs: finish_calls.append({"job_id": job_id, **kwargs}) or True
     )
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(jr.pg, "db_connection", lambda **_kwargs: nullcontext(MagicMock()))
@@ -6539,7 +6555,7 @@ def test_job_runner_continues_after_first_retryable_post_fetch_failure(monkeypat
     monkeypatch.setattr(
         repo, "_finish_job", lambda job_id, **kwargs: finish_calls.append({"job_id": job_id, **kwargs}) or True
     )
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(jr.pg, "db_connection", lambda **_kwargs: nullcontext(MagicMock()))
@@ -6655,7 +6671,7 @@ def test_job_runner_surfaces_coauthor_status_only_failures(monkeypatch: pytest.M
     monkeypatch.setattr(
         repo, "_finish_job", lambda job_id, **kwargs: finish_calls.append({"job_id": job_id, **kwargs}) or True
     )
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(jr.pg, "db_connection", lambda **_kwargs: nullcontext(MagicMock()))
@@ -6737,7 +6753,7 @@ def test_job_runner_retries_single_incomplete_target_in_large_shard(monkeypatch:
     monkeypatch.setattr(
         repo, "_finish_job", lambda job_id, **kwargs: finish_calls.append({"job_id": job_id, **kwargs}) or True
     )
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
 
@@ -6827,7 +6843,7 @@ def test_job_runner_passes_top_level_resume_cursor_from_prior_metadata(
     monkeypatch.setattr(repo, "_job_claim_write_scope", lambda *_args, **_kwargs: nullcontext(True))
     monkeypatch.setattr(repo, "_emit_job_progress", lambda **_kwargs: None)
     monkeypatch.setattr(repo, "_finish_job", lambda *_args, **_kwargs: True)
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(jr.pg, "db_connection", lambda **_kwargs: nullcontext(MagicMock()))
@@ -6938,7 +6954,7 @@ def test_job_runner_passes_coauthor_target_metadata_to_fetcher(monkeypatch: pyte
     monkeypatch.setattr(repo, "_job_claim_write_scope", lambda *_args, **_kwargs: nullcontext(True))
     monkeypatch.setattr(repo, "_emit_job_progress", lambda **_kwargs: None)
     monkeypatch.setattr(repo, "_finish_job", lambda *_args, **_kwargs: True)
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(jr.pg, "db_connection", lambda **_kwargs: nullcontext(MagicMock()))
@@ -7039,7 +7055,7 @@ def test_job_runner_threads_single_session_strategy_and_persists_once_per_shortc
     monkeypatch.setattr(repo, "_job_claim_write_scope", lambda *_args, **_kwargs: nullcontext(True))
     monkeypatch.setattr(repo, "_emit_job_progress", lambda **_kwargs: None)
     monkeypatch.setattr(repo, "_finish_job", lambda *args, **kwargs: finish_calls.append(dict(kwargs)) or True)
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(jr.pg, "db_connection", lambda **_kwargs: nullcontext(MagicMock()))
@@ -7155,7 +7171,7 @@ def test_job_runner_passes_reply_resume_cursors_from_prior_metadata(
     monkeypatch.setattr(repo, "_job_claim_write_scope", lambda *_args, **_kwargs: nullcontext(True))
     monkeypatch.setattr(repo, "_emit_job_progress", lambda **_kwargs: None)
     monkeypatch.setattr(repo, "_finish_job", lambda *_args, **_kwargs: True)
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(jr.pg, "db_connection", lambda **_kwargs: nullcontext(MagicMock()))
@@ -7286,7 +7302,7 @@ def test_job_runner_passes_top_level_resume_cursor_from_audit_payload(
     monkeypatch.setattr(repo, "_job_claim_write_scope", lambda *_args, **_kwargs: nullcontext(True))
     monkeypatch.setattr(repo, "_emit_job_progress", lambda **_kwargs: None)
     monkeypatch.setattr(repo, "_finish_job", lambda *_args, **_kwargs: True)
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(jr.pg, "db_connection", lambda **_kwargs: nullcontext(MagicMock()))
@@ -7400,7 +7416,7 @@ def test_job_runner_passes_reply_resume_cursor_from_audit_payload(
     monkeypatch.setattr(repo, "_job_claim_write_scope", lambda *_args, **_kwargs: nullcontext(True))
     monkeypatch.setattr(repo, "_emit_job_progress", lambda **_kwargs: None)
     monkeypatch.setattr(repo, "_finish_job", lambda *_args, **_kwargs: True)
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(jr.pg, "db_connection", lambda **_kwargs: nullcontext(MagicMock()))
@@ -7629,7 +7645,7 @@ def test_job_runner_uses_reply_only_retry_for_persisted_missing_reply_parents(
     monkeypatch.setattr(repo, "_job_claim_write_scope", lambda *_args, **_kwargs: nullcontext(True))
     monkeypatch.setattr(repo, "_emit_job_progress", lambda **_kwargs: None)
     monkeypatch.setattr(repo, "_finish_job", lambda *_args, **_kwargs: True)
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(jr.pg, "db_connection", lambda **_kwargs: nullcontext(MagicMock()))
@@ -7731,7 +7747,7 @@ def test_job_runner_reports_actual_comments_posts_checked(monkeypatch: pytest.Mo
         lambda **kwargs: progress_activities.append(kwargs.get("activity")),
     )
     monkeypatch.setattr(repo, "_finish_job", lambda *a, **k: True)
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(jr.pg, "db_connection", lambda **_kwargs: nullcontext(MagicMock()))
@@ -7857,7 +7873,7 @@ def test_job_runner_retry_skips_already_complete_targets(monkeypatch: pytest.Mon
     monkeypatch.setattr(
         repo, "_finish_job", lambda job_id, **kwargs: finish_calls.append({"job_id": job_id, **kwargs}) or True
     )
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(jr.pg, "db_connection", lambda **_kwargs: nullcontext(MagicMock()))
@@ -7947,7 +7963,7 @@ def test_job_runner_incomplete_fill_skips_targets_completed_by_prior_attempt(
     monkeypatch.setattr(
         repo, "_finish_job", lambda job_id, **kwargs: finish_calls.append({"job_id": job_id, **kwargs}) or True
     )
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(jr.pg, "db_connection", lambda **_kwargs: nullcontext(MagicMock()))
@@ -8036,7 +8052,7 @@ def test_job_runner_retrying_job_prefilters_complete_targets_without_retry_flag(
     monkeypatch.setattr(
         repo, "_finish_job", lambda job_id, **kwargs: finish_calls.append({"job_id": job_id, **kwargs}) or True
     )
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(jr.pg, "db_connection", lambda **_kwargs: nullcontext(MagicMock()))
@@ -8120,7 +8136,7 @@ def test_job_runner_marks_uncapped_success_complete(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(repo, "_job_claim_write_scope", lambda *_args, **_kwargs: nullcontext(True))
     monkeypatch.setattr(repo, "_emit_job_progress", lambda *a, **k: None)
     monkeypatch.setattr(repo, "_finish_job", lambda *a, **k: True)
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(jr.pg, "db_connection", lambda **_kwargs: nullcontext(MagicMock()))
@@ -8199,7 +8215,7 @@ def test_job_runner_keeps_capped_success_incomplete_when_local_cap_is_hit(monkey
     monkeypatch.setattr(repo, "_job_claim_write_scope", lambda *_args, **_kwargs: nullcontext(True))
     monkeypatch.setattr(repo, "_emit_job_progress", lambda *a, **k: None)
     monkeypatch.setattr(repo, "_finish_job", lambda *a, **k: True)
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(jr.pg, "db_connection", lambda **_kwargs: nullcontext(MagicMock()))
@@ -8315,7 +8331,7 @@ def test_job_runner_retries_only_retryable_incomplete_posts(monkeypatch: pytest.
     monkeypatch.setattr(repo, "_touch_job_heartbeat", lambda *a, **k: True)
     monkeypatch.setattr(repo, "_job_claim_write_scope", lambda *_args, **_kwargs: nullcontext(True))
     monkeypatch.setattr(repo, "_emit_job_progress", lambda *a, **k: None)
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(repo, "_retry_backoff_seconds", lambda *_args, **_kwargs: 0)
@@ -8466,7 +8482,7 @@ def test_job_runner_accepts_retryable_fetch_when_stored_comment_coverage_is_comp
     monkeypatch.setattr(repo, "_touch_job_heartbeat", lambda *a, **k: True)
     monkeypatch.setattr(repo, "_job_claim_write_scope", lambda *_args, **_kwargs: nullcontext(True))
     monkeypatch.setattr(repo, "_emit_job_progress", lambda *a, **k: None)
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(repo, "_update_job_config", lambda *a, **k: config_update_calls.append(dict(k)))
@@ -8592,7 +8608,7 @@ def test_job_runner_marks_persisted_reply_topology_gap_retryable(
     monkeypatch.setattr(repo, "_touch_job_heartbeat", lambda *a, **k: True)
     monkeypatch.setattr(repo, "_job_claim_write_scope", lambda *_args, **_kwargs: nullcontext(True))
     monkeypatch.setattr(repo, "_emit_job_progress", lambda *a, **k: None)
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(
@@ -8716,7 +8732,7 @@ def test_job_runner_reconciles_reply_only_auth_blocked_gap_despite_reply_topolog
     monkeypatch.setattr(repo, "_touch_job_heartbeat", lambda *a, **k: True)
     monkeypatch.setattr(repo, "_job_claim_write_scope", lambda *_args, **_kwargs: nullcontext(True))
     monkeypatch.setattr(repo, "_emit_job_progress", lambda *a, **k: None)
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(
@@ -8835,7 +8851,7 @@ def test_job_runner_keeps_high_coverage_terminal_pagination_gap_incomplete(
     monkeypatch.setattr(repo, "_touch_job_heartbeat", lambda *a, **k: True)
     monkeypatch.setattr(repo, "_job_claim_write_scope", lambda *_args, **_kwargs: nullcontext(True))
     monkeypatch.setattr(repo, "_emit_job_progress", lambda *a, **k: None)
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(
@@ -8966,7 +8982,7 @@ def test_job_runner_keeps_one_comment_relay_recovery_gap_incomplete(
     monkeypatch.setattr(repo, "_touch_job_heartbeat", lambda *a, **k: True)
     monkeypatch.setattr(repo, "_job_claim_write_scope", lambda *_args, **_kwargs: nullcontext(True))
     monkeypatch.setattr(repo, "_emit_job_progress", lambda *a, **k: None)
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(
@@ -9095,7 +9111,7 @@ def test_job_runner_retries_saved_public_partial_with_remaining_gap(
     monkeypatch.setattr(repo, "_touch_job_heartbeat", lambda *a, **k: True)
     monkeypatch.setattr(repo, "_job_claim_write_scope", lambda *_args, **_kwargs: nullcontext(True))
     monkeypatch.setattr(repo, "_emit_job_progress", lambda *a, **k: None)
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(
@@ -9258,7 +9274,7 @@ def test_job_runner_stops_after_first_genuine_http_429(
     monkeypatch.setattr(repo, "_touch_job_heartbeat", lambda *a, **k: True)
     monkeypatch.setattr(repo, "_job_claim_write_scope", lambda *_args, **_kwargs: nullcontext(True))
     monkeypatch.setattr(repo, "_emit_job_progress", lambda *a, **k: None)
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(repo, "_retry_backoff_seconds", lambda *_args, **_kwargs: 0)
@@ -9357,7 +9373,7 @@ def test_job_runner_completes_one_pass_incomplete_fill_with_unresolved_targets(
     monkeypatch.setattr(repo, "_touch_job_heartbeat", lambda *a, **k: True)
     monkeypatch.setattr(repo, "_job_claim_write_scope", lambda *_args, **_kwargs: nullcontext(True))
     monkeypatch.setattr(repo, "_emit_job_progress", lambda *a, **k: None)
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(
@@ -9467,7 +9483,7 @@ def test_job_runner_completed_metadata_reports_final_request_count(monkeypatch: 
     monkeypatch.setattr(repo, "_job_claim_write_scope", lambda *_args, **_kwargs: nullcontext(True))
     monkeypatch.setattr(repo, "_emit_job_progress", lambda *a, **k: None)
     monkeypatch.setattr(repo, "_finish_job", fake_finish_job)
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(jr.pg, "db_connection", lambda **_kwargs: nullcontext(MagicMock()))
@@ -9585,7 +9601,7 @@ def test_job_runner_reports_parent_child_fetch_and_write_metrics(monkeypatch: py
     monkeypatch.setattr(
         repo, "_finish_job", lambda job_id, **kwargs: finish_calls.append({"job_id": job_id, **kwargs}) or True
     )
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(jr.pg, "db_connection", lambda **_kwargs: nullcontext(MagicMock()))
@@ -9683,7 +9699,7 @@ def test_job_runner_persists_partial_success_when_auth_failed_but_comments_prese
         "_finish_job",
         lambda job_id, **kwargs: finish_calls.append({"job_id": job_id, **kwargs}) or True,
     )
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(jr.pg, "db_connection", lambda **_kwargs: nullcontext(MagicMock()))
@@ -9767,7 +9783,7 @@ def test_job_runner_reuses_one_db_connection_for_all_post_persists(monkeypatch: 
     monkeypatch.setattr(repo, "_job_claim_write_scope", lambda *_args, **_kwargs: nullcontext(True))
     monkeypatch.setattr(repo, "_emit_job_progress", lambda *a, **k: None)
     monkeypatch.setattr(repo, "_finish_job", lambda *a, **k: True)
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
 
@@ -9846,7 +9862,7 @@ def test_job_runner_commits_each_post_persist(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(repo, "_job_claim_write_scope", lambda *_args, **_kwargs: nullcontext(True))
     monkeypatch.setattr(repo, "_emit_job_progress", lambda *a, **k: None)
     monkeypatch.setattr(repo, "_finish_job", lambda *a, **k: True)
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
 
@@ -9924,7 +9940,7 @@ def test_job_runner_returns_degraded_summary_when_final_job_read_hits_db_saturat
     monkeypatch.setattr(repo, "_job_claim_write_scope", lambda *_args, **_kwargs: nullcontext(True))
     monkeypatch.setattr(repo, "_emit_job_progress", lambda *a, **k: None)
     monkeypatch.setattr(repo, "_finish_job", lambda *a, **k: True)
-    monkeypatch.setattr(repo, "_finalize_run_status", lambda *a, **k: None)
+    _isolate_run_finalization(monkeypatch)
     monkeypatch.setattr(repo, "_finish_job_followups", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(repo, "_new_job_progress_state", lambda: {})
     monkeypatch.setattr(jr.pg, "db_connection", lambda **_kwargs: nullcontext(MagicMock()))

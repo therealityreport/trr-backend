@@ -1,7 +1,9 @@
 # Local operator environment only. Never install this into the API/worker venv.
 # Independent input: do not include runtime lanes with their cryptography floor.
-pycookiecheat==0.8.0
-cryptography==43.0.3
+# Released 0.8.0 requires cryptography 43. Use the reviewed upstream revision
+# until a compatible release is available. Never override dependency metadata.
+pycookiecheat @ git+https://github.com/n8henrie/pycookiecheat.git@6139fec25e88fe2f2ea46d14ec70766389e8e99d
+cryptography>=50.0.0
 python-dotenv==1.2.5
 modal==1.7.1
 # The shared socials package eagerly imports an API scraper facade.

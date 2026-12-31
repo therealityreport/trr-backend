@@ -550,7 +550,8 @@ def test_summary_keys_for_all_settled_targets_are_queried_in_one_batch(database,
     class RecordingCursor(RealDictCursor):
         def execute(self, query, vars=None):
             if "idempotency_key=any" in str(query):
-                assert vars is not None
+                assert isinstance(vars, tuple)
+                assert isinstance(vars[2], list)
                 batches.append(list(vars[2]))
             return super().execute(query, vars)
 

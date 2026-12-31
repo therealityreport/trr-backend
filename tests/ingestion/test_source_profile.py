@@ -1,6 +1,6 @@
 """Frozen transport selection and historical intent compatibility."""
 
-from dataclasses import FrozenInstanceError, asdict
+from dataclasses import FrozenInstanceError, asdict, replace
 from datetime import UTC, datetime
 
 import pytest
@@ -59,7 +59,7 @@ def test_ordered_profile_is_explicit_versioned_and_does_not_change_public_defaul
     assert RunIntent.from_payload(ordered.payload()) == ordered
     assert ordered.digest != original.digest
     with pytest.raises(ValueError):
-        SourceProfile(**(asdict(profile) | {"source_contract_version": 1}))
+        replace(profile, source_contract_version=1)
     with pytest.raises(ValueError):
         RunIntent(account="bravotv", source_profile=profile)
 

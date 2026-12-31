@@ -9,7 +9,7 @@ import logging
 import os
 import socket
 import time
-from collections.abc import AsyncGenerator, Callable, Iterable
+from collections.abc import AsyncGenerator, AsyncIterable, Callable, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from threading import Event, Lock, Thread
 from typing import Any, cast
@@ -257,7 +257,7 @@ def _consume_sync_chunks(
 
 async def _consume_async_chunks(
     operation_id: str,
-    chunks: AsyncGenerator[str | bytes, None],
+    chunks: AsyncIterable[object],
     *,
     request_id: str | None,
 ) -> None:

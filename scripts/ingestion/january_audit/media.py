@@ -1205,7 +1205,7 @@ def saved_owner_byte_plans(local_plan, identities):
             historical_sha256=identity["sha256"],
             historical_hash_limit=None,
             format=meta["format"].lower(),
-            content_type="image/" + {"JPEG": "jpeg"}.get(meta["format"], meta["format"].lower()),
+            content_type="image/" + meta["format"].lower(),
             width=meta["width"],
             height=meta["height"],
             original_observed_at=identity["byte_clock"],

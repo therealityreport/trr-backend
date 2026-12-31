@@ -648,7 +648,7 @@ def _copy_bytes(storage, p, check, request):
         storage.put(
             p["destination_key"],
             body.getvalue(),
-            "image/" + {"JPEG": "jpeg"}.get(old["format"], old["format"].lower()),
+            "image/" + old["format"].lower(),
             check=check,
             request=request,
         )

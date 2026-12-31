@@ -98,14 +98,15 @@ def refresh_for(initial, fresh=NEW):
         public_only=True,
     )
     refresh.bind_snapshot(initial)
-    refresh._fetch_avatar = Mock(return_value=fresh)
+    fetch_avatar = Mock(return_value=fresh)
+    refresh._fetch_avatar = fetch_avatar
     refresh._avatar_native_ids["bravowwhl"] = "1063480066"
-    return refresh
+    return refresh, fetch_avatar
 
 
 def test_relocation_download_preserves_canonical_source_and_full_hash_decode():
     initial = snapshot(avatars=(AvatarSource("bravowwhl", OLD, role="owner", observed_at=OBSERVED),))
-    refresh = refresh_for(initial)
+    refresh, fetch_avatar = refresh_for(initial)
     urls = []
 
     def opener(_session, url, **kwargs):
@@ -113,7 +114,7 @@ def test_relocation_download_preserves_canonical_source_and_full_hash_decode():
         return Response(status=403 if url == OLD else 200)
 
     result = mirror_snapshot(initial, storage(opener=opener, refresh=refresh), check=lambda: None, request=lambda: None)
-    assert OLD in urls and NEW in urls and refresh._fetch_avatar.call_count == 1  # pyright: ignore[reportFunctionMemberAccess]
+    assert OLD in urls and NEW in urls and fetch_avatar.call_count == 1
     assert result.snapshot.avatars[0].source_url == OLD and result.snapshot.avatars[0].observed_at == OBSERVED
     assert result.avatars[0]["source_url"] == OLD and len(result.avatars[0]["sha256"]) == 64
     assert result.avatars[0]["observed_at"] == OBSERVED.isoformat()
@@ -127,19 +128,19 @@ def test_relocation_download_preserves_canonical_source_and_full_hash_decode():
 
 def test_changed_avatar_stays_unresolved_and_cancellation_keeps_its_origin():
     initial = snapshot(avatars=(AvatarSource("bravowwhl", OLD, observed_at=OBSERVED),))
-    refresh = refresh_for(initial, NEW.replace("/v/", "/changed/"))
+    refresh, fetch_avatar = refresh_for(initial, NEW.replace("/v/", "/changed/"))
     with pytest.raises(MediaIncomplete, match="avatar_refresh_asset_unresolved"):
         refresh(source_reference=OLD, check_cancelled=lambda: None, on_request=lambda: None)
-    assert refresh._fetch_avatar.call_count == 1  # pyright: ignore[reportFunctionMemberAccess]
+    assert fetch_avatar.call_count == 1
     with pytest.raises(MediaIncomplete, match="avatar_refresh_asset_unresolved"):
         refresh(source_reference=OLD, check_cancelled=lambda: None, on_request=lambda: None)
-    assert refresh._fetch_avatar.call_count == 1  # pyright: ignore[reportFunctionMemberAccess]
-    refresh = refresh_for(initial)
+    assert fetch_avatar.call_count == 1
+    refresh, fetch_avatar = refresh_for(initial)
     with pytest.raises(LostOwnership):
         refresh(
             source_reference=OLD, check_cancelled=Mock(side_effect=LostOwnership("fixture")), on_request=lambda: None
         )
-    refresh._fetch_avatar.assert_not_called()  # pyright: ignore[reportFunctionMemberAccess]
+    fetch_avatar.assert_not_called()
 
 
 def test_unpinned_relocation_refused_and_provenance_ambiguity_not_selected():
@@ -153,7 +154,7 @@ def test_unpinned_relocation_refused_and_provenance_ambiguity_not_selected():
             replace(
                 initial, avatars=(replace(initial.avatars[0], download_url=NEW, download_provenance=proof),)
             ).validate()
-    refresh = refresh_for(initial)
+    refresh, _ = refresh_for(initial)
     refresh._avatar_native_ids.clear()
     with pytest.raises(MediaIncomplete, match="avatar_refresh_asset_unresolved"):
         refresh(source_reference=OLD, check_cancelled=lambda: None, on_request=lambda: None)
@@ -273,10 +274,10 @@ def test_prebound_alias_rejects_role_and_delivery_ambiguity(collision):
                 replace(initial.avatars[0], username="another", download_provenance=("another", "123")),
             ),
         )
-    refresh = refresh_for(initial)
+    refresh, fetch_avatar = refresh_for(initial)
     with pytest.raises(MediaIncomplete, match="media_refresh_role_ambiguous"):
         refresh(source_reference=NEW, check_cancelled=lambda: None, on_request=lambda: None)
-    refresh._fetch_avatar.assert_not_called()  # pyright: ignore[reportFunctionMemberAccess]
+    fetch_avatar.assert_not_called()
 
 
 def test_alias_unpinned_refused_and_repeated_failure_budget_and_cancellation_unchanged():
@@ -284,18 +285,18 @@ def test_alias_unpinned_refused_and_repeated_failure_budget_and_cancellation_unc
     unpinned = replace(initial, avatars=(replace(initial.avatars[0], download_provenance=None),))
     with pytest.raises(MediaIncomplete, match="avatar_download_identity_mismatch"):
         refresh_for(unpinned)
-    refresh = refresh_for(initial, NEW.replace("/v/", "/changed/"))
+    refresh, fetch_avatar = refresh_for(initial, NEW.replace("/v/", "/changed/"))
     for _ in range(2):
         with pytest.raises(MediaIncomplete, match="avatar_refresh_asset_unresolved"):
             refresh(source_reference=NEW, check_cancelled=lambda: None, on_request=lambda: None)
-    assert refresh._fetch_avatar.call_count == 1  # pyright: ignore[reportFunctionMemberAccess]
-    refresh = refresh_for(initial)
+    assert fetch_avatar.call_count == 1
+    refresh, _ = refresh_for(initial)
     refresh._avatar_native_ids["bravowwhl"] = "999"
     with pytest.raises(MediaIncomplete, match="avatar_refresh_asset_unresolved"):
         refresh(source_reference=NEW, check_cancelled=lambda: None, on_request=lambda: None)
-    refresh = refresh_for(initial)
+    refresh, fetch_avatar = refresh_for(initial)
     with pytest.raises(LostOwnership):
         refresh(
             source_reference=NEW, check_cancelled=Mock(side_effect=LostOwnership("fixture")), on_request=lambda: None
         )
-    refresh._fetch_avatar.assert_not_called()  # pyright: ignore[reportFunctionMemberAccess]
+    fetch_avatar.assert_not_called()

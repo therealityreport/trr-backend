@@ -423,6 +423,7 @@ def test_bounded_full_root_capacity_waits_before_checkpoint_cohort_or_audit(data
 
     class AdmissionCursor(RealDictCursor):
         def execute(self, query, vars=None):
+            assert isinstance(query, str)
             normalized = " ".join(query.lower().split())
             statements.append(normalized)
             if normalized.startswith("select target_key,outcome,checkpoint"):

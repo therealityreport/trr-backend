@@ -835,7 +835,7 @@ def _ensure_instagram_detail_auth_ready_for_launch(*, account_handle: str) -> di
     transport = None
     try:
         scraper = _build_shared_instagram_scraper(detail_transport=True, browser_account_id=account_handle)
-        if not scraper._request_cookies().get("sessionid"):
+        if scraper is None or not scraper._request_cookies().get("sessionid"):
             raise RuntimeError("sessionid_missing")
         transport = DetailTransport(
             scraper=scraper,

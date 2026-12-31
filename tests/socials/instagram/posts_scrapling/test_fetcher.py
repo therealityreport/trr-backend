@@ -752,7 +752,8 @@ def test_safe_diagnostic_reports_graphql_response_before_auth_observer(_mock_scr
         cookies={},
         text="private-token",
     )
-    fetcher._http_client = SimpleNamespace(post=AsyncMock(return_value=response))  # pyright: ignore[reportAttributeAccessIssue]
+    post = AsyncMock(return_value=response)
+    fetcher._http_client = SimpleNamespace(post=post)  # pyright: ignore[reportAttributeAccessIssue]
     fetcher._pace_api_requests = AsyncMock()
     assert (
         asyncio.run(fetcher._fetch_graphql("https://www.instagram.com/graphql/query/", data={}, headers={})) is response
@@ -760,7 +761,7 @@ def test_safe_diagnostic_reports_graphql_response_before_auth_observer(_mock_scr
     assert events[0]["phase"] == "graphql" and events[0]["http_status"] == 401
     assert events[1] == "source_auth_failed"
     assert fetcher._http_client is not None
-    assert fetcher._request_count == 1 and fetcher._http_client.post.await_count == 1  # pyright: ignore[reportFunctionMemberAccess]
+    assert fetcher._request_count == 1 and post.await_count == 1
     assert "private-token" not in json.dumps(events)
 
 
@@ -785,10 +786,11 @@ def _guarded_graphql_fetcher(_mock_scrapling, text, *, status=200):
     response = httpx.Response(
         status, text=text, request=httpx.Request("POST", "https://www.instagram.com/graphql/query")
     )
-    fetcher._http_client = SimpleNamespace(post=AsyncMock(return_value=response), cookies=httpx.Cookies())  # pyright: ignore[reportAttributeAccessIssue]
+    post = AsyncMock(return_value=response)
+    fetcher._http_client = SimpleNamespace(post=post, cookies=httpx.Cookies())  # pyright: ignore[reportAttributeAccessIssue]
     fetcher._pace_api_requests = AsyncMock()
     fetcher._doc_ids_configured = ("fixture-doc",)
-    return fetcher, events
+    return fetcher, events, post
 
 
 def _native_graphql_page() -> dict[str, Any]:
@@ -811,7 +813,7 @@ def test_document_context_normal_parser_uses_error_truth_and_one_request(_mock_s
 
     payload = _native_graphql_page()
     payload["errors"] = errors
-    fetcher, events = _guarded_graphql_fetcher(_mock_scrapling, "for(;;);" + json.dumps(payload))
+    fetcher, events, post = _guarded_graphql_fetcher(_mock_scrapling, "for(;;);" + json.dumps(payload))
     fetcher._page_tokens = _extract_page_tokens(_document_context_html(["direct-secret"]))
     operations = []
     fetcher._before_source_request = operations.append
@@ -821,8 +823,9 @@ def test_document_context_normal_parser_uses_error_truth_and_one_request(_mock_s
     assert result.fetch_reason == ("graphql_error" if rejected else None)
     assert events == [("retained", payload)]
     assert fetcher._http_client is not None
-    assert operations == ["graphql"] and fetcher._request_count == fetcher._http_client.post.await_count == 1  # pyright: ignore[reportFunctionMemberAccess]
-    form = fetcher._http_client.post.await_args.kwargs["data"]  # pyright: ignore[reportFunctionMemberAccess]
+    assert operations == ["graphql"] and fetcher._request_count == post.await_count == 1
+    assert post.await_args is not None
+    form = post.await_args.kwargs["data"]
     assert form["fb_dtsg"] == "direct-secret" and form["__user"] == "0"
     assert "hsi" not in form and form["__hsi"] == "900"
 
@@ -856,10 +859,10 @@ def test_connection_contract_two_pages_accept_only_ancillary_error_after_retaini
     first["data"][root]["page_info"] = {"has_next_page": True, "end_cursor": "next-page"}
     for page in (first, second):
         page["data"][root]["edges"][0]["node"]["location"] = {"id": "place", "profile_pic_url": None}
-    fetcher, events = _guarded_graphql_fetcher(_mock_scrapling, "")
+    fetcher, events, post = _guarded_graphql_fetcher(_mock_scrapling, "")
     fetcher._doc_ids_configured = ("39229011733413759",)
     assert fetcher._http_client is not None
-    fetcher._http_client.post.side_effect = [  # pyright: ignore[reportFunctionMemberAccess]
+    post.side_effect = [
         httpx.Response(
             200,
             text="for(;;);" + json.dumps(page),
@@ -880,7 +883,7 @@ def test_connection_contract_two_pages_accept_only_ancillary_error_after_retaini
     assert not following.fetch_failed and not following.has_next_page
     assert events == [("retained", first), ("retained", second)]
     assert operations == ["graphql", "graphql"] and fetcher._request_count == 2
-    calls = fetcher._http_client.post.await_args_list  # pyright: ignore[reportFunctionMemberAccess]
+    calls = post.await_args_list
     assert len(calls) == 2
     for call in calls:
         assert call.kwargs["data"]["doc_id"] == "39229011733413759"
@@ -914,7 +917,7 @@ def test_connection_contract_partial_data_does_not_hide_legitimate_failure(_mock
     else:
         payload["status"] = "fail"
         payload["message"] = "login_required"
-    fetcher, events = _guarded_graphql_fetcher(_mock_scrapling, "for(;;);" + json.dumps(payload))
+    fetcher, events, post = _guarded_graphql_fetcher(_mock_scrapling, "for(;;);" + json.dumps(payload))
     result = asyncio.run(fetcher.fetch_posts_page("bravotv"))
     assert result.fetch_failed and result.posts == []
     assert result.auth_failed is (variant in {"auth", "nested_auth"})
@@ -928,7 +931,7 @@ def test_connection_contract_partial_data_does_not_hide_legitimate_failure(_mock
     )
     assert events[1:] == expected_failures
     assert fetcher._http_client is not None
-    assert fetcher._request_count == fetcher._http_client.post.await_count == 1  # pyright: ignore[reportFunctionMemberAccess]
+    assert fetcher._request_count == post.await_count == 1
 
 
 def test_connection_contract_reverse_partial_error_requires_reverse_pagination_proof(_mock_scrapling):
@@ -938,12 +941,13 @@ def test_connection_contract_reverse_partial_error_requires_reverse_pagination_p
     payload["errors"] = [_optional_location_error()]
     root = "xdt_api__v1__feed__user_timeline_graphql_connection"
     payload["data"][root]["page_info"] = {"has_previous_page": False, "start_cursor": None}
-    fetcher, events = _guarded_graphql_fetcher(_mock_scrapling, "for(;;);" + json.dumps(payload))
+    fetcher, events, post = _guarded_graphql_fetcher(_mock_scrapling, "for(;;);" + json.dumps(payload))
     result = asyncio.run(fetcher.fetch_posts_page("bravotv", cursor="before-cursor", direction="reverse"))
     assert not result.fetch_failed and len(result.posts) == 1
     assert events == [("retained", payload)]
     assert fetcher._http_client is not None
-    variables = json.loads(fetcher._http_client.post.await_args.kwargs["data"]["variables"])  # pyright: ignore[reportFunctionMemberAccess]
+    assert post.await_args is not None
+    variables = json.loads(post.await_args.kwargs["data"]["variables"])
     assert variables["before"] == "before-cursor" and variables["after"] is None
     assert variables["first"] is None and variables["last"] == fetcher._page_size
     assert fetcher._request_count == 1
@@ -970,7 +974,7 @@ def test_nested_machine_failure_retained_before_one_callback_and_request(
     else:
         error.update(marker)
     payload["errors"] = [error]
-    fetcher, events = _guarded_graphql_fetcher(_mock_scrapling, "for(;;);" + json.dumps(payload))
+    fetcher, events, post = _guarded_graphql_fetcher(_mock_scrapling, "for(;;);" + json.dumps(payload))
     operations = []
     fetcher._before_source_request = operations.append
 
@@ -980,7 +984,7 @@ def test_nested_machine_failure_retained_before_one_callback_and_request(
     assert events == [("retained", payload), ("failure", callback)]
     assert operations == ["graphql"]
     assert fetcher._http_client is not None
-    assert result.request_count == fetcher._request_count == fetcher._http_client.post.await_count == 1  # pyright: ignore[reportFunctionMemberAccess]
+    assert result.request_count == fetcher._request_count == post.await_count == 1
 
 
 @pytest.mark.parametrize("auth_state", ["authenticated", "public"])
@@ -1019,12 +1023,15 @@ def test_document_context_absent_dtsg_preserves_warmup_and_request_budget(
     response = httpx.Response(
         200, json=_native_graphql_page(), request=httpx.Request("POST", "https://www.instagram.com/graphql/query")
     )
+    post = AsyncMock(return_value=response)
+    warmup_call = AsyncMock(return_value=warmup)
     fetcher._http_client = SimpleNamespace(  # pyright: ignore[reportAttributeAccessIssue]
-        get=AsyncMock(return_value=warmup), post=AsyncMock(return_value=response), cookies=httpx.Cookies()
+        get=warmup_call, post=post, cookies=httpx.Cookies()
     )
     if auth_state != "public":
         assert fetcher._fetcher is not None
-        fetcher._fetcher.async_fetch = AsyncMock(return_value=warmup)
+        warmup_call = AsyncMock(return_value=warmup)
+        fetcher._fetcher.async_fetch = warmup_call
     fetcher._rebuild_http_client = AsyncMock()
     fetcher._pace_api_requests = AsyncMock()
     fetcher._doc_ids_configured = ("fixture-doc",)
@@ -1040,14 +1047,14 @@ def test_document_context_absent_dtsg_preserves_warmup_and_request_budget(
     assert fetcher._http_client is not None
     if auth_state != "public":
         assert fetcher._fetcher is not None
-    warmup_call = fetcher._http_client.get if auth_state == "public" else fetcher._fetcher.async_fetch  # pyright: ignore[reportOptionalMemberAccess]
-    assert warmup_call.await_count == fetcher._http_client.post.await_count == 1  # pyright: ignore[reportFunctionMemberAccess]
+    assert warmup_call.await_count == post.await_count == 1
     assert fetcher.runtime_metadata["http_client"] == "httpx"
     assert fetcher.runtime_metadata["browser_used"] is (auth_state != "public")
     assert fetcher.runtime_metadata["scrapling_fetcher_class"] == (
         None if auth_state == "public" else "StealthyFetcher"
     )
-    form = fetcher._http_client.post.await_args.kwargs["data"]  # pyright: ignore[reportFunctionMemberAccess]
+    assert post.await_args is not None
+    form = post.await_args.kwargs["data"]
     assert "fb_dtsg" not in form and "jazoest" not in form
     assert form["av"] == ("0" if auth_state == "public" else "viewer") and form["__user"] == "0"
 
@@ -1057,13 +1064,13 @@ def test_guarded_structured_graphql_success_retains_evidence_without_text_auth(_
     import asyncio
 
     payload = _native_graphql_page()
-    fetcher, events = _guarded_graphql_fetcher(_mock_scrapling, prefix + json.dumps(payload))
+    fetcher, events, post = _guarded_graphql_fetcher(_mock_scrapling, prefix + json.dumps(payload))
     result = asyncio.run(fetcher.fetch_posts_page("bravotv"))
     assert not result.fetch_failed and not result.auth_failed and len(result.posts) == 1
     assert not result.has_next_page
     assert events == [("retained", payload)]
     assert fetcher._http_client is not None
-    assert fetcher._request_count == fetcher._http_client.post.await_count == 1  # pyright: ignore[reportFunctionMemberAccess]
+    assert fetcher._request_count == post.await_count == 1
 
 
 @pytest.mark.parametrize("with_connection", [False, True])
@@ -1073,13 +1080,13 @@ def test_guarded_graphql_1357001_retained_before_one_auth_failure(_mock_scraplin
     payload = {"error": 1357001, "errorSummary": "Log in to continue"}
     if with_connection:
         payload.update(_native_graphql_page())
-    fetcher, events = _guarded_graphql_fetcher(_mock_scrapling, "for(;;);" + json.dumps(payload))
+    fetcher, events, post = _guarded_graphql_fetcher(_mock_scrapling, "for(;;);" + json.dumps(payload))
     result = asyncio.run(fetcher.fetch_posts_page("bravotv"))
     assert result.fetch_failed and result.auth_failed and result.posts == []
     assert result.fetch_reason == "login_required" and not result.retryable
     assert events == [("retained", payload), ("failure", "source_auth_failed")]
     assert fetcher._http_client is not None
-    assert fetcher._request_count == fetcher._http_client.post.await_count == 1  # pyright: ignore[reportFunctionMemberAccess]
+    assert fetcher._request_count == post.await_count == 1
 
 
 @pytest.mark.parametrize(
@@ -1097,14 +1104,14 @@ def test_guarded_graphql_1357001_retained_before_one_auth_failure(_mock_scraplin
 def test_guarded_graphql_error_or_missing_connection_never_succeeds(_mock_scrapling, payload, reason, auth):
     import asyncio
 
-    fetcher, events = _guarded_graphql_fetcher(_mock_scrapling, "for (;;);" + json.dumps(payload))
+    fetcher, events, post = _guarded_graphql_fetcher(_mock_scrapling, "for (;;);" + json.dumps(payload))
     result = asyncio.run(fetcher.fetch_posts_page("bravotv"))
     assert result.fetch_failed and result.posts == [] and result.auth_failed is auth
     assert result.fetch_reason == reason
     assert events[0] == ("retained", payload)
     assert events[1:] == ([("failure", "source_auth_failed")] if auth else [])
     assert fetcher._http_client is not None
-    assert fetcher._request_count == fetcher._http_client.post.await_count == 1  # pyright: ignore[reportFunctionMemberAccess]
+    assert fetcher._request_count == post.await_count == 1
 
 
 @pytest.mark.parametrize(
@@ -1113,13 +1120,13 @@ def test_guarded_graphql_error_or_missing_connection_never_succeeds(_mock_scrapl
 def test_guarded_graphql_invalid_or_unrecognized_payload_stays_unresolved(_mock_scrapling, text):
     import asyncio
 
-    fetcher, events = _guarded_graphql_fetcher(_mock_scrapling, text)
+    fetcher, events, post = _guarded_graphql_fetcher(_mock_scrapling, text)
     result = asyncio.run(fetcher.fetch_posts_page("bravotv"))
     assert result.fetch_failed and not result.auth_failed and result.posts == []
     assert result.fetch_reason == "non_json_response" and not result.retryable
     assert events == []
     assert fetcher._http_client is not None
-    assert fetcher._request_count == fetcher._http_client.post.await_count == 1  # pyright: ignore[reportFunctionMemberAccess]
+    assert fetcher._request_count == post.await_count == 1
 
 
 @pytest.mark.parametrize(
@@ -1132,7 +1139,7 @@ def test_guarded_graphql_invalid_or_unrecognized_payload_stays_unresolved(_mock_
 def test_graphql_html_failure_needs_structured_auth_evidence(_mock_scrapling, body, auth):
     import asyncio
 
-    fetcher, _ = _guarded_graphql_fetcher(_mock_scrapling, body)
+    fetcher, _, _ = _guarded_graphql_fetcher(_mock_scrapling, body)
     result = asyncio.run(fetcher.fetch_posts_page("bravotv"))
     assert result.fetch_failed and result.auth_failed is auth and result.posts == []
     assert result.fetch_reason == "html_challenge_or_auth_required"
@@ -1142,7 +1149,7 @@ def test_graphql_html_failure_needs_structured_auth_evidence(_mock_scrapling, bo
 def test_graphql_http400_exact_checkpoint_remains_auth_failure(_mock_scrapling):
     import asyncio
 
-    fetcher, events = _guarded_graphql_fetcher(
+    fetcher, events, _ = _guarded_graphql_fetcher(
         _mock_scrapling, '{"status":"fail","message":"checkpoint_required"}', status=400
     )
     result = asyncio.run(fetcher.fetch_posts_page("bravotv"))
@@ -1177,7 +1184,7 @@ def test_guarded_malformed_connection_is_retained_and_fails_without_more_request
     import asyncio
 
     payload = {"data": {"xdt_api__v1__feed__user_timeline_graphql_connection": connection}}
-    fetcher, events = _guarded_graphql_fetcher(_mock_scrapling, "for(;;);" + json.dumps(payload))
+    fetcher, events, post = _guarded_graphql_fetcher(_mock_scrapling, "for(;;);" + json.dumps(payload))
     fetcher._doc_ids_configured = ("first-doc", "must-not-be-requested")
     result = asyncio.run(fetcher.fetch_posts_page("bravotv"))
     assert result.fetch_failed and not result.auth_failed and result.posts == []
@@ -1185,7 +1192,7 @@ def test_guarded_malformed_connection_is_retained_and_fails_without_more_request
     assert not result.has_next_page and not result.retryable
     assert events == [("retained", payload)]
     assert fetcher._http_client is not None
-    assert fetcher._request_count == fetcher._http_client.post.await_count == 1  # pyright: ignore[reportFunctionMemberAccess]
+    assert fetcher._request_count == post.await_count == 1
     assert fetcher._doc_id_used is None and not fetcher._doc_id_success_counts
 
 
@@ -1197,13 +1204,13 @@ def test_guarded_valid_empty_connection_requires_explicit_direction_terminal(_mo
         {"has_previous_page": False, "start_cursor": None} if reverse else {"has_next_page": False, "end_cursor": None}
     )
     payload = {"data": {"xdt_api__v1__feed__user_timeline_graphql_connection": {"edges": [], "page_info": info}}}
-    fetcher, events = _guarded_graphql_fetcher(_mock_scrapling, "for(;;);" + json.dumps(payload))
+    fetcher, events, post = _guarded_graphql_fetcher(_mock_scrapling, "for(;;);" + json.dumps(payload))
     result = asyncio.run(fetcher.fetch_posts_page("bravotv", direction="reverse" if reverse else "forward"))
     assert not result.fetch_failed and not result.auth_failed and result.posts == []
     assert not result.has_next_page and result.end_cursor is None
     assert events == [("retained", payload)]
     assert fetcher._http_client is not None
-    assert fetcher._request_count == fetcher._http_client.post.await_count == 1  # pyright: ignore[reportFunctionMemberAccess]
+    assert fetcher._request_count == post.await_count == 1
 
 
 def test_warmup_emits_structured_log_success(_mock_scrapling, caplog):

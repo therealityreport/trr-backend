@@ -490,6 +490,8 @@ def parse_comment_evidence(
         if not parent and any(key in payload for key in ("child_comments", "replies")):
             raise CommentSourceError("Native child page requires its parent identity")
         nodes = payload.get("comments", payload.get("child_comments", payload.get("replies")))
+        if not isinstance(nodes, list):
+            raise CommentSourceError("Invalid native comment page")
         if parent:
             more = payload.get("has_more_tail_child_comments")
             if payload.get("has_more_head_child_comments") is True:
