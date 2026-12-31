@@ -29,7 +29,9 @@ checkout is dirty. Only push trusted code. Tests execute with your local permiss
 - Markdown under `docs/` and the root README need no pytest run. Changed test modules select themselves.
   CI tooling selects the CI contract tests. Known Python packages select their test directories.
   Unmapped inputs, removed files, missing targets or empty test selections fall back to all offline tests.
-  The offline marker excludes browser, vision and live tests.
+  The offline marker excludes browser, vision and live tests. The broad check runs serial pytest
+  groups to isolate PostgreSQL fixtures and reply transport timing from unrelated tests. The last group
+  collects everything outside those groups, including new directories.
 - Git's common directory holds local success receipts in `trr-pre-push/`. A pytest hit requires the
   same base and tip, hook bytes, test command, controlled environment, interpreter, platform and installed
   package versions and origins. Use `--fresh` after editing an installed dependency in place or changing
