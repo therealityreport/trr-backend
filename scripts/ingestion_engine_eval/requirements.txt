@@ -1,4 +1,4 @@
 dbos==3.3.0
 temporalio==1.35.0
-psycopg[binary]==3.3.8
+psycopg[binary]==3.3.11
 pytest==9.2.0

@@ -2,6 +2,7 @@
 --extra-index-url https://download.pytorch.org/whl/cpu
 -r requirements.modal.lean.in
 
+filelock>=4.3.0
 numpy==1.26.4
 deepface>=0.0.93,<0.0.101  # 0.0.101+ drops TensorFlow and adds opencv-contrib; needs a vision smoke first
 opencv-python==4.11.0.86

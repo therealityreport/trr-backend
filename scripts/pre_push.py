@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 
 OFFLINE = "not browser and not vision and not live"
-RUFF = ["uvx", "--offline", "ruff@0.17.4"]
+RUFF = ["uvx", "--offline", "ruff@0.17.8"]
 CI_TESTS = ["tests/scripts/test_ci_workflow.py", "tests/scripts/test_pre_push.py", "tests/scripts/test_ci_timing.py"]
 # Explicit mappings only. Missing tests, removals and unclassified inputs widen the check.
 LANES = {
