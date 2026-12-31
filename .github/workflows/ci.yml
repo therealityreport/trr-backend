@@ -6,6 +6,10 @@ on:
       - main
   pull_request:
 
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -265,4 +269,31 @@ jobs:
           ffprobe -version
 
       - name: Run full suite (excluding browser/vision/live)
-        run: python -m pytest tests -q --durations=20 -m "not browser and not vision and not live"
+        shell: bash
+        run: |
+          # Worker shutdown and Modal scans spend much of their time waiting.
+          slow_paths=(tests/ingestion tests/scripts)
+          ignores=()
+          for path in "${slow_paths[@]}"; do
+            ignores+=("--ignore=$path")
+          done
+          run_suite() {
+            local lane=$1
+            shift
+            time python -m pytest "$@" -q --durations=20 -m "not browser and not vision and not live" \
+              -o "cache_dir=$RUNNER_TEMP/pytest-$lane"
+          }
+          run_suite slow "${slow_paths[@]}" > "$RUNNER_TEMP/slow.log" 2>&1 &
+          slow_pid=$!
+          run_suite rest tests "${ignores[@]}" > "$RUNNER_TEMP/rest.log" 2>&1 &
+          rest_pid=$!
+
+          status=0
+          wait "$slow_pid" || status=1
+          wait "$rest_pid" || status=1
+          for lane in slow rest; do
+            echo "::group::Offline pytest ($lane)"
+            cat "$RUNNER_TEMP/$lane.log"
+            echo "::endgroup::"
+          done
+          exit "$status"
