@@ -70,6 +70,7 @@ def test_cancel_only_superseded_pr_runs() -> None:
 
 def test_offline_suite_runs_all_pairs_even_after_failure() -> None:
     job = yaml.safe_load(_WORKFLOW_PATH.read_text())["jobs"]["test-full"]
+    assert _step(job, "Prepare offline video fixture tools")["if"] == "matrix.shard == 1"
     assert job["strategy"] == {"fail-fast": False, "matrix": {"shard": list(range(6))}}
     assert _step_run(job, "Run full suite (excluding browser/vision/live)") == (
         "python scripts/ci_offline.py ${{ matrix.shard }}"

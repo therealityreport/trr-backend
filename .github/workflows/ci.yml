@@ -291,7 +291,9 @@ jobs:
       - name: Install dependencies
         run: uv pip sync --system requirements.lock.txt
 
+      # Ingestion certification builds a real clip in tests/ingestion (lane 2).
       - name: Prepare offline video fixture tools
+        if: matrix.shard == 1
         run: |
           if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
             sudo apt-get update
