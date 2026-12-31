@@ -1,0 +1,78 @@
+# Rolling nearest-rank p95, including queue time. Observe only, never run PR code.
+name: CI latency
+on:
+  workflow_run:
+    workflows: ["ci","Secret Scan"]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  actions: read
+
+jobs:
+  latency:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.event == 'pull_request' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Report last 20 routine first attempts including failures and queue time
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_FILE: ${{ github.event.workflow_run.name == 'Secret Scan' && 'secret-scan.yml' || 'ci.yml' }}
+        shell: python
+        run: |
+          import datetime as dt
+          import json
+          import math
+          import os
+          import subprocess
+
+          def sample(rows):
+              # GitHub lists newest runs first. A rerun must not replace a slow first attempt.
+              result = []
+              for row in rows:
+                  if row["event"] != "pull_request" and not (
+                      row["event"] == "push" and row["head_branch"] == "main"
+                  ):
+                      continue
+                  if row["run_attempt"] > 1:
+                      row = api(f"runs/{row['id']}/attempts/1")
+                  if row["status"] != "completed" or row["conclusion"] in ("cancelled", "skipped"):
+                      continue
+                  def timestamp(key):
+                      return dt.datetime.fromisoformat(row[key].replace("Z", "+00:00"))
+                  seconds = int((timestamp("updated_at") - timestamp("created_at")).total_seconds())
+                  if seconds < 0:
+                      raise ValueError("Invalid workflow timestamps")
+                  result.append((seconds, row["id"], row["conclusion"]))
+                  if len(result) == 20:
+                      break
+              return result
+
+          def api(path):
+              return json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/actions/{path}"]))
+
+          def history():
+              for page in range(1, 11):
+                  rows = api(f"workflows/{workflow}/runs?per_page=100&page={page}")["workflow_runs"]
+                  yield from rows
+                  if len(rows) < 100:
+                      return
+              raise RuntimeError("History truncated before reaching 20 eligible runs")
+
+          def report(rows):
+              if not rows:
+                  return "No eligible runs yet"
+              p95 = sorted(s for s, _, _ in rows)[math.ceil(.95 * len(rows)) - 1]
+              state = "provisional" if len(rows) < 20 else ("met" if p95 < 120 else "missed")
+              failures = sum(c != "success" for _, _, c in rows)
+              line = f"{workflow} p95 {p95}s, target <120s ({state}), n={len(rows)}, unsuccessful={failures}"
+              print(("::warning::" if p95 >= 120 else "") + line)
+              details = [f"- [{i}](https://github.com/{repo}/actions/runs/{i}/attempts/1) {s}s ({c})"
+                         for s, i, c in rows]
+              return "\n".join([line, "", *details])
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          workflow = os.environ["CI_FILE"]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+              print(report(sample(history())), file=out)
