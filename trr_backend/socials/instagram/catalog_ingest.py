@@ -2568,7 +2568,9 @@ def run_durable_instagram_details(job: Mapping[str, Any], *, worker_id: str) -> 
     soft_seconds = min(600, max(90, int(config.get("details_chunk_seconds") or 600)))
     target_limit = min(50, max(1, int(config.get("details_chunk_targets") or 50)))
     scraper = _build_shared_instagram_scraper(detail_transport=True, browser_account_id=account)
-    if not scraper._request_cookies().get("sessionid") and not config.get("allow_public_transport_fallback"):
+    if scraper is None or (
+        not scraper._request_cookies().get("sessionid") and not config.get("allow_public_transport_fallback")
+    ):
         raise SharedStageRuntimeError(
             "Instagram detail authentication is unavailable",
             error_code="sessionid_missing",

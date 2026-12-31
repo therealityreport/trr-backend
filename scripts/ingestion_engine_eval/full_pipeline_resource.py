@@ -427,7 +427,7 @@ def schema_preflight(dsn, root, binaries):
     (root / "schema.sql").write_bytes(dump.stdout)
 
 
-def create_legacy_job(dsn, stage, config=None, *, run_id=None, claim=True) -> dict[str, Any]:
+def create_legacy_job(dsn, stage: str, config=None, *, run_id=None, claim=True) -> dict[str, Any]:
     from trr_backend.db import pg
     from trr_backend.socials import social_season_analytics_impl as legacy
 

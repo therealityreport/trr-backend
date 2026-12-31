@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from threading import Lock
@@ -1449,20 +1449,29 @@ def fetch_one(
     return _run_with_transient_retry(_run)
 
 
+def _query_params(params: Iterable[Any] | None) -> Sequence[Any] | Mapping[str, Any]:
+    if params is None:
+        return []
+    if isinstance(params, (Mapping, Sequence)):
+        return params
+    return tuple(params)
+
+
 def execute(
     query: str,
     params: Iterable[Any] | None = None,
     *,
     conn: connection_type | None = None,
 ) -> None:
+    bound_params = _query_params(params)
     if conn is not None:
         with db_cursor(conn=conn, label="execute") as cur:
-            cur.execute(query, params or [])
+            cur.execute(query, bound_params)
         return
 
     def _run() -> None:
         with db_cursor() as cur:
-            cur.execute(query, params or [])
+            cur.execute(query, bound_params)
 
     _run_with_transient_retry(_run)
 
@@ -1473,15 +1482,16 @@ def execute_returning(
     *,
     conn: connection_type | None = None,
 ) -> list[dict[str, Any]]:
+    bound_params = _query_params(params)
     if conn is not None:
         with db_cursor(conn=conn, label="execute_returning") as cur:
-            cur.execute(query, params or [])
+            cur.execute(query, bound_params)
             rows = cur.fetchall()
             return [dict(row) for row in rows]
 
     def _run() -> list[dict[str, Any]]:
         with db_cursor() as cur:
-            cur.execute(query, params or [])
+            cur.execute(query, bound_params)
             rows = cur.fetchall()
             return [dict(row) for row in rows]
 

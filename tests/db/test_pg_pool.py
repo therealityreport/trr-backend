@@ -1527,3 +1527,31 @@ def test_atomic_batch_reuses_default_checkout_without_inner_commits(monkeypatch,
     assert pool.getconn_calls == pool.putconn_calls == 1
     assert pool.connection.commit_calls == (0 if abort else 1)
     assert lock_pool.getconn_calls == lock_pool.putconn_calls == 1
+
+
+@pytest.mark.parametrize("execute", [pg.execute, pg.execute_returning])
+def test_execute_reuses_bound_parameters_on_retry(monkeypatch, execute):
+    attempts = []
+
+    class Cursor:
+        def execute(self, query, params):
+            attempts.append(tuple(params))
+            if len(attempts) == 1:
+                raise RuntimeError("SSL SYSCALL error: EOF detected")
+
+        def fetchall(self):
+            return []
+
+    @contextmanager
+    def cursor():
+        yield Cursor()
+
+    monkeypatch.setattr(pg, "db_cursor", cursor)
+    monkeypatch.setattr(pg, "reset_pool", lambda **kwargs: None)
+    execute("SELECT %s, %s", iter((1, 2)))
+    assert attempts == [(1, 2), (1, 2)]
+
+
+def test_query_params_preserves_named_parameters():
+    params = {"id": 3}
+    assert pg._query_params(params) is params

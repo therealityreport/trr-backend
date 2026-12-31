@@ -559,6 +559,7 @@ def test_public_profile_entrypoints_never_resolve_ambient_auth(monkeypatch, entr
     monkeypatch.setattr(scraper_module.InstagramScraper, "_rate_limit", lambda *_: None)
     if entrypoint == "catalog":
         scraper = catalog_ingest._build_shared_instagram_scraper(browser_account_id="ambient")
+        assert scraper is not None
         assert scraper.fetch_profile_info("isolation_fixture", delay=0) == payload
     elif entrypoint == "preview":
         from api.routers.socials.instagram_scrape import preview_instagram_profile

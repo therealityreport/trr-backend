@@ -14,7 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from importlib.metadata import version
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from trr_backend.ingestion.domain import Conflict, LostOwnership, Stage
 from trr_backend.ingestion.workflow_store import PARTITION_SIZE, WorkflowStore
@@ -194,7 +194,7 @@ class DBOSAdapter:
                 if result.get("stop"):
                     return continuation(item, result["stop"])
                 if result.get("sleep"):
-                    DBOS.sleep(result["sleep"])
+                    DBOS.sleep(cast(float, result["sleep"]))
             return continuation(item, None)
 
         self.partition = partition

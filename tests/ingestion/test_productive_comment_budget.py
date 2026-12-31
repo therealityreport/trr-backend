@@ -281,5 +281,6 @@ def test_non_january_productive_intent_uses_the_same_budget_rules(database):
             "update social.instagram_ingestion_runs set intent=%s::jsonb,intent_hash=%s where run_id=%s",
             (stable_json(changed.payload()), changed.digest, args["run_id"]),
         )
-    result = extend_productive_budgets(store, **(binding | {"intent_hash": changed.digest}))
+    binding["intent_hash"] = changed.digest
+    result = extend_productive_budgets(store, **binding)
     assert len(result) == 1
