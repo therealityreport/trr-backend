@@ -19,10 +19,15 @@ from trr_backend.ingestion.workflow_store import PARTITION_SIZE, WorkflowStore
 from trr_backend.ingestion.workflows import ControlPlaneError, DBOSAdapter, RuntimeConfig, Scheduler
 
 base_database = database_fixture
+engine_database = database_fixture
 
 
 @pytest.fixture(scope="module")
 def database(base_database):
+    return _workflow_database(base_database)
+
+
+def _workflow_database(base_database):
     _, tx = base_database
     with tx() as conn, conn.cursor() as cur:
         cur.execute(
@@ -569,10 +574,13 @@ def test_live_uncertain_or_accepted_owner_does_not_serialize_eligible_target(dat
     assert active.tick(active_part, 2) == {"sleep": 1.0}
 
 
-def test_real_dbos_bounded_runtime_restricted_role_and_partition_history(database, register_isolated_postgres):
+def test_real_dbos_bounded_runtime_restricted_role_and_partition_history(engine_database, register_isolated_postgres):
     pytest.importorskip("dbos")
     from dbos import DBOS
 
+    # Earlier scheduler tests intentionally leave active owners and reservations behind.
+    # Give the bounded engine its own cluster and the same workflow schema.
+    database = _workflow_database(engine_database)
     store, tx = database
     run, _ = run_fixture(database, 70)
     with tx() as conn:
@@ -666,7 +674,7 @@ DBOSAdapter(scheduler,config).run_bounded(lambda:psycopg2.connect(sys.argv[2]))
     assert child.returncode == 0, child.stdout + child.stderr
     assert sql(
         database, "select count(*) from social.instagram_ingestion_receipts where run_id=%s", (run["run_id"],)
-    ) == [(70,)]
+    ) == [(70,)], child.stdout + child.stderr
     assert sql(database, "select state from social.instagram_ingestion_runs where run_id=%s", (run["run_id"],)) == [
         ("completed",)
     ]

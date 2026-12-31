@@ -291,6 +291,9 @@ def test_observer_requires_ssl_in_connection_without_rewriting_published_dsn():
 def test_observer_pooler_ignores_startup_options_but_session_guards_are_verified(monkeypatch, ignored_guard):
     import psycopg2
 
+    # Probe a missing default without changing libpq settings for later loopback fixtures.
+    private_env = {}
+    monkeypatch.setattr(probe, "os", SimpleNamespace(environ=private_env))
     observed, closed, calls = [], [], []
     # Model the live pooler: startup options have no effect, and server-side
     # pg_stat_ssl may be false despite client TLS. Only SET changes this state.
@@ -343,6 +346,7 @@ def test_observer_pooler_ignores_startup_options_but_session_guards_are_verified
         observer = make()
         observer.close()
         assert closed == [True] and state["server_ssl"] is False
+    assert private_env["PGSSLMODE"] == "require"
     assert calls[0]["sslmode"] == "require" and calls[0]["connect_timeout"] == 5
     assert "default_transaction_read_only=on" in calls[0]["options"]
     assert "statement_timeout=5000" in calls[0]["options"] and "row_security=off" in calls[0]["options"]

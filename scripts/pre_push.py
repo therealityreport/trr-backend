@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 
 OFFLINE = "not browser and not vision and not live"
-RUFF = ["uvx", "--offline", "ruff@0.17.4"]
+RUFF = ["uvx", "--offline", "ruff@0.17.8"]
 CI_TESTS = ["tests/scripts/test_ci_workflow.py", "tests/scripts/test_pre_push.py", "tests/scripts/test_ci_timing.py"]
 # Explicit mappings only. Missing tests, removals and unclassified inputs widen the check.
 LANES = {
@@ -104,6 +104,24 @@ def fingerprint(python: str, base: str, tip: str, commands: list[list[str]], env
     return hashlib.sha256(inputs + versions + Path(__file__).read_bytes()).hexdigest()
 
 
+def offline_groups(root: Path) -> list[list[str]]:
+    # Keep database fixtures and timing-sensitive transport tests out of unrelated
+    # pytest sessions. Run sequentially to avoid contention on developer machines.
+    paths = [
+        "tests/repositories/test_reddit_capture_postgres.py",
+        "tests/ingestion/test_parallel_reply_transport.py",
+        "tests/ingestion_engine_eval",
+        "tests/ingestion",
+    ]
+    groups = []
+    ignores = []
+    for path in paths:
+        if (root / path).exists():
+            groups.append([path, *ignores])
+            ignores.append(f"--ignore={path}")
+    return [*groups, ["tests", *ignores]]
+
+
 def check(base: str, tip: str, *, fresh: bool = False) -> None:
     start = time.monotonic()
     if git("rev-parse", "--is-shallow-repository") != "false":
@@ -134,8 +152,10 @@ def check(base: str, tip: str, *, fresh: bool = False) -> None:
             run(*RUFF, "check", "--", *batch)
             run(*RUFF, "format", "--check", "--", *batch)
         if tests:
-            command = [python, "-m", "pytest", "-q", "-m", OFFLINE, *tests]
-            key = fingerprint(python, base, tip, [command], env)
+            prefix = [python, "-m", "pytest", "-q", "-m", OFFLINE]
+            broad = [[*prefix, *group] for group in offline_groups(root)]
+            commands = broad if tests == ["tests"] else [[*prefix, *tests]]
+            key = fingerprint(python, base, tip, commands, env)
             receipt = common / "trr-pre-push" / key
             if not fresh and receipt.is_file() and receipt.read_bytes() == key.encode():
                 print("Reused passed pytest for this range and environment.", file=sys.stderr)
@@ -144,13 +164,15 @@ def check(base: str, tip: str, *, fresh: bool = False) -> None:
                 receipt.unlink(missing_ok=True)
                 print("Running " + " ".join(tests), file=sys.stderr, flush=True)
                 try:
-                    run(*command)
+                    for command in commands:
+                        run(*command)
                 except subprocess.CalledProcessError as error:
                     if error.returncode != 5 or tests == ["tests"]:
                         raise
                     # A marker-only file can collect zero offline tests. Do not count it as a pass.
                     print("No related offline tests collected. Running all offline tests.", file=sys.stderr)
-                    run(python, "-m", "pytest", "-q", "-m", OFFLINE, "tests")
+                    for command in broad:
+                        run(*command)
                 receipt.write_text(key)
     print(f"pre-push passed in {time.monotonic() - start:.2f}s", file=sys.stderr)
 

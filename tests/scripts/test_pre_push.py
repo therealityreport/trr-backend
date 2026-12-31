@@ -127,3 +127,26 @@ def test_snapshot_checks_secrets_every_time_and_reuses_only_success(
     assert sum("pytest" in args for args in calls) == 4
     assert calls[-1][-1] == "tests"
     assert file.read_text() == "dirty"
+
+
+def test_broad_groups_cover_each_file_exactly_once(tmp_path: Path) -> None:
+    files = [
+        "tests/ingestion/test_parallel_reply_transport.py",
+        "tests/ingestion/test_comments.py",
+        "tests/ingestion_engine_eval/test_fenced_adapter.py",
+        "tests/repositories/test_reddit_capture_postgres.py",
+        "tests/repositories/test_new.py",
+        "tests/new_area/test_new.py",
+    ]
+    for file in files:
+        write(tmp_path, file)
+    groups = gate.offline_groups(tmp_path)
+    for file in files:
+        owners = [
+            target
+            for target, *options in groups
+            if (file == target or file.startswith(target + "/"))
+            and not any(file.startswith(option.removeprefix("--ignore=")) for option in options)
+        ]
+        assert len(owners) == 1, (file, owners)
+    assert groups[-1][0] == "tests"

@@ -41,9 +41,9 @@ jobs:
         run: python scripts/check_repo_hygiene.py
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.13.3"
+          version: "0.14.0"
           enable-cache: true
           cache-dependency-glob: |
             requirements.lock.txt
@@ -53,7 +53,7 @@ jobs:
         run: |
           cp requirements.lock.txt /tmp/requirements.lock.before.txt
           uv pip compile requirements.in \
-            --python-version 3.11 \
+            --python-version 3.11.18 \
             --python-platform x86_64-manylinux_2_28 \
             -o requirements.lock.txt
           diff -u /tmp/requirements.lock.before.txt requirements.lock.txt
@@ -91,9 +91,9 @@ jobs:
         run: python scripts/check_repo_hygiene.py
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.13.3"
+          version: "0.14.0"
           enable-cache: true
           cache-dependency-glob: requirements.lock.txt
 
@@ -118,9 +118,9 @@ jobs:
           persist-credentials: false
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.13.3"
+          version: "0.14.0"
           enable-cache: true
           cache-dependency-glob: requirements.lock.txt
           ignore-nothing-to-cache: true
@@ -154,13 +154,13 @@ jobs:
         if: steps.changed.outputs.files != ''
         env:
           CHANGED_PY_FILES: ${{ steps.changed.outputs.files }}
-        run: printf '%s' "$CHANGED_PY_FILES" | xargs -r uvx ruff@0.17.4 check
+        run: printf '%s' "$CHANGED_PY_FILES" | xargs -r uvx ruff@0.17.8 check
 
       - name: Ruff format check (changed files only)
         if: steps.changed.outputs.files != ''
         env:
           CHANGED_PY_FILES: ${{ steps.changed.outputs.files }}
-        run: printf '%s' "$CHANGED_PY_FILES" | xargs -r uvx ruff@0.17.4 format --check
+        run: printf '%s' "$CHANGED_PY_FILES" | xargs -r uvx ruff@0.17.8 format --check
 
 
   typecheck:
@@ -178,9 +178,9 @@ jobs:
           python-version: "3.11.18"
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.13.3"
+          version: "0.14.0"
           enable-cache: true
           cache-dependency-glob: requirements.lock.txt
 
@@ -204,9 +204,9 @@ jobs:
           persist-credentials: false
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.13.3"
+          version: "0.14.0"
           enable-cache: true
           cache-dependency-glob: |
             requirements.modal.lean.lock.txt
@@ -221,7 +221,7 @@ jobs:
           recompile_and_diff() {
             local infile="$1" lockfile="$2"; shift 2
             cp "$lockfile" "/tmp/$(basename "$lockfile").before"
-            uv pip compile "$infile" --python-version 3.11 "$@" -o "$lockfile"
+            uv pip compile "$infile" --python-version 3.11.18 "$@" -o "$lockfile"
             diff -u "/tmp/$(basename "$lockfile").before" "$lockfile"
           }
           recompile_and_diff requirements.modal.lean.in requirements.modal.lean.lock.txt \
@@ -250,9 +250,9 @@ jobs:
           python-version: "3.11.18"
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.13.3"
+          version: "0.14.0"
           enable-cache: true
           cache-dependency-glob: requirements.lock.txt
 

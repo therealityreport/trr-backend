@@ -6,7 +6,7 @@ Use Python 3.11 with the backend dependencies in `.venv`, Git, Gitleaks 8.30.1 a
 From the backend root, warm the pinned Ruff tool once and fetch the target branch.
 
 ```sh
-uvx ruff@0.17.4 --version
+uvx ruff@0.17.8 --version
 git fetch origin main
 .venv/bin/python scripts/pre_push.py check --base origin/main
 .venv/bin/python scripts/pre_push.py install
@@ -29,7 +29,9 @@ checkout is dirty. Only push trusted code. Tests execute with your local permiss
 - Markdown under `docs/` and the root README need no pytest run. Changed test modules select themselves.
   CI tooling selects the CI contract tests. Known Python packages select their test directories.
   Unmapped inputs, removed files, missing targets or empty test selections fall back to all offline tests.
-  The offline marker excludes browser, vision and live tests.
+  The offline marker excludes browser, vision and live tests. The broad check runs serial pytest
+  groups to isolate PostgreSQL fixtures and reply transport timing from unrelated tests. The last group
+  collects everything outside those groups, including new directories.
 - Git's common directory holds local success receipts in `trr-pre-push/`. A pytest hit requires the
   same base and tip, hook bytes, test command, controlled environment, interpreter, platform and installed
   package versions and origins. Use `--fresh` after editing an installed dependency in place or changing
@@ -58,3 +60,37 @@ Modal checks took another 26. Those waits motivated the split. Compare with the 
 check the SHA, individual step outcomes and combined test counts, and account for cache and runner variation.
 Elapsed time includes queue and retry gaps. Runner minutes sum job durations across attempts before billing
 rules. They exclude other workflows unless supplied separately. This report does not estimate dollars.
+
+### First comparison after the change
+
+| CI event | Baseline elapsed | After elapsed | Baseline runner minutes | After runner minutes |
+| --- | ---: | ---: | ---: | ---: |
+| [PR #208](https://github.com/therealityreport/trr-backend/actions/runs/52880383876) | 522 s | 319 s | 12.95 | 9.73 |
+| [Main after merge](https://github.com/therealityreport/trr-backend/actions/runs/52881200694) | 568 s | 344 s | 13.90 | 10.87 |
+
+Both December 31 runs passed 9,986 offline tests with 1,318 skipped and 176 deselected.
+The December 28 main baseline passed 9,975, with the same skip and deselection counts.
+The separate Secret Scan used 20 seconds on the PR and 48 seconds on main after the change.
+These are single observations across different commits. The runners and cache state can vary.
+On the local CI commit the installed hook took 3.47 s, then 1.23 s for an identical Git input with
+pytest reuse. Neither run exercised the broad fallback.
+
+### Updating dependencies
+
+Use Python 3.11.18 as pinned in `.python-version` and uv 0.14.0. The patched Soup Sieve package
+requires at least Python 3.11.5. The Python 3.12 canary remains separate. Reproduce each lock with
+the command on its second line. Keep the operator cookie packages outside the backend environment.
+When updating Ruff, warm its new version and compare the installed hook with the previous tracked
+version before replacing it. Never overwrite a custom hook.
+
+### Early 3.11 patches
+
+Python 3.11.0 through 3.11.4 cannot install the patched Soup Sieve release. Prefer the pinned
+Python patch for all environments. If you must reproduce an existing early 3.11 setup, the
+following compatibility command retains its previous Soup Sieve version and the rest of the
+backend lock. That older parser has known advisories. Keep it isolated from untrusted input and
+do not use this override to generate or deploy the shared locks.
+
+```sh
+printf '%s\n' 'soupsieve==2.10' | uv pip install --python .venv/bin/python --overrides - -r requirements.lock.txt
+```

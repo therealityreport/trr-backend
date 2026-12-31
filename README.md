@@ -19,7 +19,7 @@ The TRR Backend Data Pipeline is a Supabase-first data processing system that tr
 ## 🚀 Quick Start
 
 ### Prerequisites
-- Python 3.11 or higher
+- Python 3.11 or higher (3.11.18 is pinned for CI, see [early 3.11 patches](docs/ci.md#early-311-patches))
 - Supabase project URL + Service Role key
 - API keys for TMDb, IMDb, and Gemini AI
 - Optional: AWS credentials for S3 media mirroring

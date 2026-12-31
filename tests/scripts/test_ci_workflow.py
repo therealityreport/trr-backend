@@ -39,16 +39,16 @@ def test_ci_enforces_the_selected_v4_backend_contract() -> None:
     changed_files = _step_run(lint, "Determine changed Python files")
     assert "git diff --name-only --diff-filter=ACMR" in changed_files
     assert _step_run(lint, "Ruff check (changed files only)") == (
-        "printf '%s' \"$CHANGED_PY_FILES\" | xargs -r uvx ruff@0.17.4 check"
+        "printf '%s' \"$CHANGED_PY_FILES\" | xargs -r uvx ruff@0.17.8 check"
     )
     assert _step_run(lint, "Ruff format check (changed files only)") == (
-        "printf '%s' \"$CHANGED_PY_FILES\" | xargs -r uvx ruff@0.17.4 format --check"
+        "printf '%s' \"$CHANGED_PY_FILES\" | xargs -r uvx ruff@0.17.8 format --check"
     )
 
     modal_locks = jobs["modal-locks"]
     assert modal_locks["name"] == "Modal lockfile freshness (non-blocking)"
     assert modal_locks["continue-on-error"] is True
-    assert 'uv pip compile "$infile" --python-version 3.11 "$@" -o "$lockfile"' in _step_run(
+    assert 'uv pip compile "$infile" --python-version 3.11.18 "$@" -o "$lockfile"' in _step_run(
         modal_locks, "Verify lean/browser/vision lockfile freshness"
     )
 
