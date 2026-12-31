@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path
 from typing import Any
 
-import pytest
 import yaml
 
 _WORKFLOW_PATH = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "ci.yml"
@@ -28,7 +26,8 @@ def test_ci_enforces_the_selected_v4_backend_contract() -> None:
     typecheck = jobs["typecheck"]
     assert typecheck["name"] == "Pyright"
     assert "continue-on-error" not in typecheck
-    assert _step_run(typecheck, "Pyright") == "pyright"
+    assert _step_run(typecheck, "Pyright") == "pyright --threads"
+    assert "pyright==1.1.414" in _step_run(typecheck, "Install dependencies")
 
     py312_canary = jobs["test-py312-canary"]
     assert py312_canary["continue-on-error"] is True
@@ -53,7 +52,7 @@ def test_ci_enforces_the_selected_v4_backend_contract() -> None:
     )
 
     full_pytest = jobs["test-full"]
-    assert full_pytest["name"] == "Full pytest (non-blocking)"
+    assert full_pytest["name"] == "Full pytest (non-blocking) / ${{ matrix.shard }}"
     assert full_pytest["continue-on-error"] is True
 
     assert _step_run(jobs["test"], "Run API tests") == "python -m pytest tests/api -q --durations=20"
@@ -69,27 +68,19 @@ def test_cancel_only_superseded_pr_runs() -> None:
     }
 
 
-@pytest.mark.parametrize("failed_lane", ["none", "slow", "rest"])
-def test_offline_suite_reports_both_partitions(tmp_path: Path, failed_lane: str) -> None:
+def test_offline_suite_runs_all_pairs_even_after_failure() -> None:
     job = yaml.safe_load(_WORKFLOW_PATH.read_text())["jobs"]["test-full"]
-    script = _step_run(job, "Run full suite (excluding browser/vision/live)")
-    stub = """
-    python() {
-      echo "$@"
-      [[ "$*" != *"pytest-$failed_lane" ]]
-    }
-    """
-    result = subprocess.run(
-        ["bash", "-eo", "pipefail", "-c", stub + script],
-        env={"RUNNER_TEMP": str(tmp_path), "failed_lane": failed_lane},
-        capture_output=True,
-        text=True,
-        check=False,
+    assert job["strategy"] == {"fail-fast": False, "matrix": {"shard": list(range(6))}}
+    assert _step_run(job, "Run full suite (excluding browser/vision/live)") == (
+        "python scripts/ci_offline.py ${{ matrix.shard }}"
     )
-    assert result.returncode == int(failed_lane != "none")
-    flags = "-q --durations=20 -m not browser and not vision and not live -o cache_dir="
-    assert f"-m pytest tests/ingestion tests/scripts {flags}{tmp_path}/pytest-slow" in result.stdout
-    assert (
-        f"-m pytest tests --ignore=tests/ingestion --ignore=tests/scripts {flags}{tmp_path}/pytest-rest"
-        in result.stdout
-    )
+
+
+def test_operator_lock_is_checked_separately() -> None:
+    job = yaml.safe_load(_WORKFLOW_PATH.read_text())["jobs"]["operator-lock"]
+    assert "continue-on-error" not in job
+    command = _step_run(job, "Verify isolated operator environment")
+    assert "git diff --exit-code -- requirements.operator-cookies.lock.txt" in command
+    assert "uv pip sync requirements.operator-cookies.lock.txt" in command
+    assert "uv pip check" in command
+    assert "inspect.signature(chrome_cookies).bind(" in command

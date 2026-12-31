@@ -187,10 +187,10 @@ jobs:
       - name: Install dependencies
         run: |
           uv pip sync --system requirements.lock.txt
-          uv pip install --system pyright==1.1.390
+          uv pip install --system pyright==1.1.414
 
       - name: Pyright
-        run: pyright
+        run: pyright --threads
 
 
   modal-locks:
@@ -232,8 +232,40 @@ jobs:
             --python-platform x86_64-manylinux_2_28 --index-strategy unsafe-best-match
 
 
+  operator-lock:
+    name: Operator lock and import
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          enable-cache: true
+          cache-dependency-glob: requirements.operator-cookies.lock.txt
+      - name: Verify isolated operator environment
+        run: |
+          uv venv --python 3.11.18
+          uv pip compile requirements.operator-cookies.in --python-version 3.11.18 \
+            --python-platform x86_64-manylinux_2_28 -o requirements.operator-cookies.lock.txt
+          git diff --exit-code -- requirements.operator-cookies.lock.txt
+          uv pip sync requirements.operator-cookies.lock.txt
+          uv pip check
+          .venv/bin/python - <<'PY'
+          import inspect
+          from pycookiecheat import chrome_cookies
+          inspect.signature(chrome_cookies).bind("https://example.invalid", cookie_file="fixture")
+          PY
+
   test-full:
-    name: Full pytest (non-blocking)
+    name: Full pytest (non-blocking) / ${{ matrix.shard }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
@@ -269,31 +301,4 @@ jobs:
           ffprobe -version
 
       - name: Run full suite (excluding browser/vision/live)
-        shell: bash
-        run: |
-          # Worker shutdown and Modal scans spend much of their time waiting.
-          slow_paths=(tests/ingestion tests/scripts)
-          ignores=()
-          for path in "${slow_paths[@]}"; do
-            ignores+=("--ignore=$path")
-          done
-          run_suite() {
-            local lane=$1
-            shift
-            time python -m pytest "$@" -q --durations=20 -m "not browser and not vision and not live" \
-              -o "cache_dir=$RUNNER_TEMP/pytest-$lane"
-          }
-          run_suite slow "${slow_paths[@]}" > "$RUNNER_TEMP/slow.log" 2>&1 &
-          slow_pid=$!
-          run_suite rest tests "${ignores[@]}" > "$RUNNER_TEMP/rest.log" 2>&1 &
-          rest_pid=$!
-
-          status=0
-          wait "$slow_pid" || status=1
-          wait "$rest_pid" || status=1
-          for lane in slow rest; do
-            echo "::group::Offline pytest ($lane)"
-            cat "$RUNNER_TEMP/$lane.log"
-            echo "::endgroup::"
-          done
-          exit "$status"
+        run: python scripts/ci_offline.py ${{ matrix.shard }}
