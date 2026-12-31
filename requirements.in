@@ -63,7 +63,7 @@ sentry-sdk[fastapi]>=2.0.0
 mcp>=1.2.0,<2  # 2.x changes the server API; migrate separately
 
 # Security minimums shared by runtime lanes. Keep operator cookie extraction
-# separate: pycookiecheat requires cryptography 43 and must not downgrade these.
+# separate so local operator tools cannot change runtime dependency resolution.
 aiohttp>=3.14.3
 anyio>=4.14.2
 h2>=4.4.1

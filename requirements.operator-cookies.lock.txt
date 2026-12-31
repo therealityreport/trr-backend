@@ -52,7 +52,7 @@ click==8.5.1
     #   browserforge
     #   modal
     #   scrapling
-cryptography==43.0.3
+cryptography==50.0.2
     # via
     #   -r requirements.operator-cookies.in
     #   pycookiecheat
@@ -150,7 +150,7 @@ protego==0.7.0
     # via scrapling
 protobuf==7.36.2
     # via modal
-pycookiecheat==0.8.0
+pycookiecheat @ git+https://github.com/n8henrie/pycookiecheat.git@6139fec25e88fe2f2ea46d14ec70766389e8e99d
     # via -r requirements.operator-cookies.in
 pycparser==3.12
     # via cffi
